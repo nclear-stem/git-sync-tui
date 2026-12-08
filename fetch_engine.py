@@ -1,4 +1,4 @@
-"""Concurrent Fetch / Pull engine with live `git --progress` parsing."""
+"""Concurrent Fetch / Pull engine supporting non-blocking single-repo and batch execution."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Iterable, Sequence
@@ -37,21 +37,23 @@ class FetchMode(str, Enum):
 
 
 class FetchStatus(str, Enum):
-    QUEUED = "queued"
-    RUNNING = "running"
-    SYNCED = "synced"
-    UPDATED = "updated"
-    WARN = "warn"
-    FAILED = "failed"
+    IDLE = "idle"          # scanned, ready for manual single/multi/all selection
+    QUEUED = "queued"      # submitted to worker pool
+    RUNNING = "running"    # actively fetching/pulling
+    SYNCED = "synced"      # up-to-date, 0 new commits
+    UPDATED = "updated"    # pulled new commits or fetched commits behind
+    WARN = "warn"          # skipped (no remote / detached / cancelled)
+    FAILED = "failed"      # git returned non-zero / timed out
 
 
 FETCH_SORT_ORDER = {
     FetchStatus.FAILED: 0,
-    FetchStatus.WARN: 1,
-    FetchStatus.RUNNING: 2,
-    FetchStatus.QUEUED: 3,
-    FetchStatus.UPDATED: 4,
+    FetchStatus.RUNNING: 1,
+    FetchStatus.QUEUED: 2,
+    FetchStatus.UPDATED: 3,
+    FetchStatus.WARN: 4,
     FetchStatus.SYNCED: 5,
+    FetchStatus.IDLE: 6,
 }
 
 
@@ -67,11 +69,12 @@ class FetchRepoState:
     is_github: bool = False
     is_owned: bool = False
     dirty_count: int = 0
+    behind_count: int = 0
     is_detached: bool = False
 
-    status: FetchStatus = FetchStatus.QUEUED
+    status: FetchStatus = FetchStatus.IDLE
     progress: float = 0.0
-    stage: str = "queued"
+    stage: str = "idle"
     delta_commits: int = 0
     delta_kind: str = ""
     elapsed: float = 0.0
@@ -155,7 +158,7 @@ def extract_fetch_error(lines: Sequence[str], returncode: int) -> str:
 
 
 class FetchEngine:
-    """Thread-safe concurrent pull/fetch runner."""
+    """Thread-safe non-blocking per-repo & batch pull/fetch runner."""
 
     def __init__(
         self,
@@ -180,19 +183,29 @@ class FetchEngine:
         self.lock = threading.RLock()
         self.auth: AuthStatus = AuthStatus()
         self.repos: list[FetchRepoState] = []
-        self.running: bool = False
         self.has_started_once: bool = False
         self.run_started_at: float = 0.0
         self.run_finished_at: float = 0.0
 
         self._cancel_event = threading.Event()
         self._active_procs: set[subprocess.Popen] = set()
-        self._run_generation = 0
-        self._coordinator: threading.Thread | None = None
+        self._in_flight: set[int] = set()
+        self._futures: set[Future] = set()
+        self._pool: ThreadPoolExecutor | None = None
+
+    @property
+    def running(self) -> bool:
+        with self.lock:
+            return bool(self._in_flight)
 
     def _notify(self) -> None:
         if self._on_change is not None:
             self._on_change()
+
+    def _ensure_pool(self) -> ThreadPoolExecutor:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self.jobs)
+        return self._pool
 
     def load_scanned(self, auth: AuthStatus, scanned_items: list[tuple[str, str, dict]]) -> None:
         """Populate repository list from a shared workspace scan."""
@@ -212,8 +225,11 @@ class FetchEngine:
                     is_github=info["is_github"],
                     is_owned=info["is_owned"],
                     dirty_count=info["dirty_count"],
+                    behind_count=info["behind_count"],
                     is_detached=info["is_detached"],
                     old_head=info["head_oid"],
+                    status=FetchStatus.IDLE,
+                    stage="idle",
                 )
             )
         with self.lock:
@@ -222,7 +238,6 @@ class FetchEngine:
         self._notify()
 
     def scan_standalone(self, auth: AuthStatus | None = None) -> list[FetchRepoState]:
-        """Discover and inspect repos directly (used in tests or standalone calls)."""
         raw = discover_repos(self.root, max_depth=self.max_depth)
         auth_obj = auth or self.auth
         items: list[tuple[str, str, dict]] = []
@@ -238,7 +253,11 @@ class FetchEngine:
     def cancel(self) -> None:
         self._cancel_event.set()
         with self.lock:
+            for fut in list(self._futures):
+                fut.cancel()
             procs = list(self._active_procs)
+            pool = self._pool
+            self._pool = None
         for p in procs:
             try:
                 p.terminate()
@@ -252,32 +271,40 @@ class FetchEngine:
                     p.kill()
                 except OSError:
                     pass
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def start_sync(
         self,
         repo_indices: Iterable[int] | None = None,
         mode_override: FetchMode | None = None,
-    ) -> bool:
+    ) -> int:
+        """Enqueue one, several, or all repos concurrently without blocking other submissions.
+
+        Returns the number of newly queued repositories.
+        """
         with self.lock:
-            if self.running or not self.repos:
-                return False
+            if not self.repos:
+                return 0
             mode = mode_override or self.mode
             if repo_indices is None:
-                targets = list(self.repos)
+                candidates = list(self.repos)
             else:
                 idx_set = set(repo_indices)
-                targets = [r for r in self.repos if r.index in idx_set]
+                candidates = [r for r in self.repos if r.index in idx_set]
+
+            # Skip repos already queued/running so users can fire off single repos non-blockingly!
+            targets = [r for r in candidates if r.index not in self._in_flight]
             if not targets:
-                return False
+                return 0
 
             self._cancel_event.clear()
-            self._run_generation += 1
-            gen = self._run_generation
-            self.running = True
+            if not self._in_flight:
+                self.run_started_at = time.monotonic()
+                self.run_finished_at = 0.0
             self.has_started_once = True
-            self.run_started_at = time.monotonic()
-            self.run_finished_at = 0.0
 
+            pool = self._ensure_pool()
             for r in targets:
                 r.status = FetchStatus.QUEUED
                 r.progress = 0.0
@@ -288,31 +315,32 @@ class FetchEngine:
                 r.summary_note = ""
                 r.commits_log = []
                 r.output_lines = []
+                self._in_flight.add(r.index)
+                fut = pool.submit(self._run_one_tracked, r, mode)
+                self._futures.add(fut)
 
         self._notify()
-        t = threading.Thread(target=self._run_batch, args=(targets, mode, gen), daemon=True)
-        self._coordinator = t
-        t.start()
-        return True
+        return len(targets)
 
     def wait(self) -> None:
-        if self._coordinator is not None:
-            self._coordinator.join()
+        """Block until all currently queued/running fetch tasks finish."""
+        while True:
+            with self.lock:
+                pending = list(self._futures)
+            if not pending:
+                break
+            wait_futures(pending)
+            with self.lock:
+                self._futures = {f for f in self._futures if not f.done()}
 
-    def _run_batch(self, targets: list[FetchRepoState], mode: FetchMode, gen: int) -> None:
-        workers = min(len(targets), self.jobs)
+    def _run_one_tracked(self, repo: FetchRepoState, mode: FetchMode) -> None:
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures: list[Future] = [pool.submit(self._sync_one, r, mode) for r in targets]
-                for fut in futures:
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
+            self._sync_one(repo, mode)
         finally:
             with self.lock:
-                if self._run_generation == gen:
-                    self.running = False
+                self._in_flight.discard(repo.index)
+                self._futures = {f for f in self._futures if not f.done()}
+                if not self._in_flight:
                     self.run_finished_at = time.monotonic()
             self._notify()
 
@@ -363,7 +391,9 @@ class FetchEngine:
             repo.remote_name = info["remote_name"]
             repo.remote_url = info["remote_url"]
             repo.is_github = info["is_github"]
+            repo.is_owned = info["is_owned"]
             repo.dirty_count = info["dirty_count"]
+            repo.behind_count = info["behind_count"]
 
         if not repo.remote_name:
             with self.lock:
@@ -497,6 +527,7 @@ class FetchEngine:
         delta_kind = "none"
         final_status = FetchStatus.SYNCED
         note = "already up to date"
+        new_behind = 0
 
         if effective_mode == FetchMode.FETCH:
             if repo.upstream:
@@ -505,6 +536,7 @@ class FetchEngine:
                 )
                 if rc_b == 0 and behind_s.isdigit():
                     delta = int(behind_s)
+                    new_behind = delta
                 if delta > 0:
                     delta_kind = "behind"
                     final_status = FetchStatus.WARN if detached_note else FetchStatus.UPDATED
@@ -539,6 +571,7 @@ class FetchEngine:
 
         with self.lock:
             repo.new_head = new_head
+            repo.behind_count = new_behind
             repo.status = final_status
             repo.progress = 1.0
             repo.stage = final_status.value
@@ -557,9 +590,10 @@ class FetchEngine:
         except OSError:
             pass
 
-    def snapshot_stats(self, is_scanning: bool = False) -> dict:
+    def snapshot_stats(self, selected_count: int = 0, is_scanning: bool = False) -> dict:
         with self.lock:
             total = len(self.repos)
+            idle = sum(1 for r in self.repos if r.status == FetchStatus.IDLE)
             synced = sum(1 for r in self.repos if r.status == FetchStatus.SYNCED)
             updated = sum(1 for r in self.repos if r.status == FetchStatus.UPDATED)
             warn = sum(1 for r in self.repos if r.status == FetchStatus.WARN)
@@ -567,21 +601,26 @@ class FetchEngine:
             running = sum(1 for r in self.repos if r.status == FetchStatus.RUNNING)
             queued = sum(1 for r in self.repos if r.status == FetchStatus.QUEUED)
             dirty = sum(1 for r in self.repos if r.dirty_count > 0)
+            behind_repos = sum(1 for r in self.repos if r.behind_count > 0)
             done = synced + updated + warn + failed
             ok = synced + updated
             total_commits = sum(r.delta_commits for r in self.repos if r.delta_commits > 0)
 
-            if total == 0:
-                overall_progress = 1.0
+            active_batch = [r for r in self.repos if r.status != FetchStatus.IDLE]
+            batch_count = len(active_batch)
+            is_running = bool(self._in_flight)
+
+            if batch_count == 0:
+                overall_progress = 0.0
                 health_ratio = 1.0
             else:
-                if self.running or queued > 0 or running > 0:
-                    overall_progress = sum(r.progress for r in self.repos) / total
+                if is_running:
+                    overall_progress = sum(r.progress for r in active_batch) / batch_count
                 else:
-                    overall_progress = (ok + warn * 0.5) / total
-                health_ratio = (total - failed) / total
+                    overall_progress = (ok + warn * 0.5) / batch_count
+                health_ratio = (batch_count - failed) / batch_count
 
-            if self.running and self.run_started_at > 0:
+            if is_running and self.run_started_at > 0:
                 elapsed = time.monotonic() - self.run_started_at
             elif self.run_finished_at > 0 and self.run_started_at > 0:
                 elapsed = self.run_finished_at - self.run_started_at
@@ -590,6 +629,9 @@ class FetchEngine:
 
             return {
                 "total": total,
+                "idle": idle,
+                "selected": selected_count,
+                "batch_count": batch_count,
                 "done": done,
                 "ok": ok,
                 "synced": synced,
@@ -599,11 +641,12 @@ class FetchEngine:
                 "running": running,
                 "queued": queued,
                 "dirty": dirty,
+                "behind_repos": behind_repos,
                 "total_commits": total_commits,
                 "overall_progress": overall_progress,
                 "health_ratio": health_ratio,
                 "elapsed": elapsed,
-                "is_running": self.running,
+                "is_running": is_running,
                 "is_scanning": is_scanning,
                 "auth": self.auth,
             }

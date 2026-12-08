@@ -1,4 +1,4 @@
-"""Selective Push engine to GitHub main with gh credential integration and live progress."""
+"""Selective Push engine supporting non-blocking single-repo and batch pushes to GitHub main."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Iterable, Sequence
@@ -156,7 +156,7 @@ def push_readiness_rank(repo: PushRepoState) -> int:
 
 
 class PushEngine:
-    """Thread-safe manual selective push orchestrator."""
+    """Thread-safe non-blocking manual selective push orchestrator."""
 
     def __init__(
         self,
@@ -179,18 +179,28 @@ class PushEngine:
         self.lock = threading.RLock()
         self.auth: AuthStatus = AuthStatus()
         self.repos: list[PushRepoState] = []
-        self.running: bool = False
         self.run_started_at: float = 0.0
         self.run_finished_at: float = 0.0
 
         self._cancel_event = threading.Event()
         self._active_procs: set[subprocess.Popen] = set()
-        self._run_generation = 0
-        self._coordinator: threading.Thread | None = None
+        self._in_flight: set[int] = set()
+        self._futures: set[Future] = set()
+        self._pool: ThreadPoolExecutor | None = None
+
+    @property
+    def running(self) -> bool:
+        with self.lock:
+            return bool(self._in_flight)
 
     def _notify(self) -> None:
         if self._on_change is not None:
             self._on_change()
+
+    def _ensure_pool(self) -> ThreadPoolExecutor:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self.jobs)
+        return self._pool
 
     def _apply_info(self, repo: PushRepoState, info: dict) -> None:
         repo.branch = info["branch"]
@@ -237,7 +247,11 @@ class PushEngine:
     def cancel(self) -> None:
         self._cancel_event.set()
         with self.lock:
+            for fut in list(self._futures):
+                fut.cancel()
             procs = list(self._active_procs)
+            pool = self._pool
+            self._pool = None
         for p in procs:
             try:
                 p.terminate()
@@ -251,28 +265,32 @@ class PushEngine:
                     p.kill()
                 except OSError:
                     pass
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def start_push(
         self,
         repo_indices: Iterable[int],
         dry_run: bool = False,
         commit_message: str | None = None,
-    ) -> bool:
+    ) -> int:
+        """Enqueue one or more selected repos non-blockingly for push to GitHub main.
+
+        Returns the number of newly queued repositories.
+        """
         with self.lock:
-            if self.running:
-                return False
             idx_set = set(repo_indices)
-            targets = [r for r in self.repos if r.index in idx_set]
+            candidates = [r for r in self.repos if r.index in idx_set]
+            targets = [r for r in candidates if r.index not in self._in_flight]
             if not targets:
-                return False
+                return 0
 
             self._cancel_event.clear()
-            self._run_generation += 1
-            gen = self._run_generation
-            self.running = True
-            self.run_started_at = time.monotonic()
-            self.run_finished_at = 0.0
+            if not self._in_flight:
+                self.run_started_at = time.monotonic()
+                self.run_finished_at = 0.0
 
+            pool = self._ensure_pool()
             for r in targets:
                 r.status = PushStatus.QUEUED
                 r.progress = 0.0
@@ -281,43 +299,36 @@ class PushEngine:
                 r.elapsed = 0.0
                 r.summary_note = ""
                 r.output_lines = []
+                self._in_flight.add(r.index)
+                fut = pool.submit(self._run_one_tracked, r, dry_run, commit_message)
+                self._futures.add(fut)
 
         self._notify()
-        t = threading.Thread(
-            target=self._run_batch,
-            args=(targets, dry_run, commit_message, gen),
-            daemon=True,
-        )
-        self._coordinator = t
-        t.start()
-        return True
+        return len(targets)
 
     def wait(self) -> None:
-        if self._coordinator is not None:
-            self._coordinator.join()
+        while True:
+            with self.lock:
+                pending = list(self._futures)
+            if not pending:
+                break
+            wait_futures(pending)
+            with self.lock:
+                self._futures = {f for f in self._futures if not f.done()}
 
-    def _run_batch(
+    def _run_one_tracked(
         self,
-        targets: list[PushRepoState],
+        repo: PushRepoState,
         dry_run: bool,
         commit_message: str | None,
-        gen: int,
     ) -> None:
-        workers = min(len(targets), self.jobs)
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures: list[Future] = [
-                    pool.submit(self._push_one, r, dry_run, commit_message) for r in targets
-                ]
-                for fut in futures:
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
+            self._push_one(repo, dry_run, commit_message)
         finally:
             with self.lock:
-                if self._run_generation == gen:
-                    self.running = False
+                self._in_flight.discard(repo.index)
+                self._futures = {f for f in self._futures if not f.done()}
+                if not self._in_flight:
                     self.run_finished_at = time.monotonic()
             self._notify()
 
@@ -420,11 +431,8 @@ class PushEngine:
         ):
             gh_helper = f"!{shlex.quote(self.auth.gh_bin)} auth git-credential"
             if repo.is_owned:
-                # Repo belongs to the active `gh` user: prioritize `gh` over any stale keychain entry.
                 cmd.extend(["-c", "credential.helper=", "-c", f"credential.helper={gh_helper}"])
             else:
-                # Different owner: keep existing git credential helper first (e.g. dual-account keychain)
-                # and append `gh` as fallback for fresh machines where only `gh` is logged in.
                 cmd.extend(["-c", f"credential.helper={gh_helper}"])
         cmd.extend(push_args)
 
@@ -585,15 +593,16 @@ class PushEngine:
             queued = sum(1 for r in self.repos if r.status == PushStatus.QUEUED)
             pushed_commits = sum(r.pushed_commits for r in self.repos)
 
-            active_batch = [
-                r for r in self.repos if r.status != PushStatus.IDLE
-            ]
-            if active_batch:
-                batch_progress = sum(r.progress for r in active_batch) / len(active_batch)
+            active_batch = [r for r in self.repos if r.status != PushStatus.IDLE]
+            batch_count = len(active_batch)
+            is_running = bool(self._in_flight)
+
+            if batch_count > 0:
+                batch_progress = sum(r.progress for r in active_batch) / batch_count
             else:
                 batch_progress = (ahead_repos / total) if total > 0 else 0.0
 
-            if self.running and self.run_started_at > 0:
+            if is_running and self.run_started_at > 0:
                 elapsed = time.monotonic() - self.run_started_at
             elif self.run_finished_at > 0 and self.run_started_at > 0:
                 elapsed = self.run_finished_at - self.run_started_at
@@ -614,10 +623,10 @@ class PushEngine:
                 "running": running,
                 "queued": queued,
                 "pushed_commits": pushed_commits,
-                "batch_count": len(active_batch),
+                "batch_count": batch_count,
                 "batch_progress": batch_progress,
                 "elapsed": elapsed,
-                "is_running": self.running,
+                "is_running": is_running,
                 "is_scanning": is_scanning,
                 "auth": self.auth,
             }

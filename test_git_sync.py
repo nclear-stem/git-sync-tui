@@ -1,4 +1,4 @@
-"""Automated tests for unified git-sync-tui (Menu + Fetch + Push)."""
+"""Automated tests for unified git-sync-tui (Menu + non-blocking single/multi Fetch & Push)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from core import (
 from fetch_engine import FetchEngine, FetchMode, FetchStatus
 from push_engine import PushEngine, PushStatus
 from renderer import (
-    AppScreen,
     FetchFilterMode,
     FetchSortKey,
     PushFilterMode,
@@ -85,20 +84,33 @@ class TestUnifiedEndToEnd(unittest.TestCase):
         _git(dest, "config", "user.name", "Test")
         return dest, seed, bare
 
-    def test_fetch_then_push_unified_workflow(self) -> None:
-        # Repo A receives upstream commit -> FETCH pulls it
+    def test_single_select_and_non_blocking_fetch_and_push(self) -> None:
+        # Repo A receives upstream commit -> single-select FETCH pulls ONLY Repo A
         repo_a, seed_a, _ = self._make_repo("repo-a", "team/repo-a")
         (seed_a / "README.md").write_text("v2 from remote\n", encoding="utf-8")
-        _git(seed_a, "commit", "-am", "remote update")
+        _git(seed_a, "commit", "-am", "remote update A")
         _git(seed_a, "push", "origin", "main")
 
-        # Repo B has local commit -> PUSH pushes it to main
+        # Repo B has local commit -> single-select PUSH pushes ONLY Repo B
         repo_b, _, bare_b = self._make_repo("repo-b")
-        (repo_b / "local.txt").write_text("my feature\n", encoding="utf-8")
+        (repo_b / "local.txt").write_text("my feature B\n", encoding="utf-8")
         _git(repo_b, "add", ".")
-        _git(repo_b, "commit", "-m", "local feature")
+        _git(repo_b, "commit", "-m", "local feature B")
 
-        auth = AuthStatus(ok=True, checked=True, method="git-credential", username="doraemon4u", protocol="https", detail="gh@doraemon4u (https)")
+        # Repo C also has local commit -> submitted concurrently without waiting for B
+        repo_c, _, bare_c = self._make_repo("repo-c")
+        (repo_c / "local_c.txt").write_text("my feature C\n", encoding="utf-8")
+        _git(repo_c, "add", ".")
+        _git(repo_c, "commit", "-m", "local feature C")
+
+        auth = AuthStatus(
+            ok=True,
+            checked=True,
+            method="git-credential",
+            username="nclear-stem",
+            protocol="https",
+            detail="gh@nclear-stem (https)",
+        )
         raw = discover_repos(str(self.work))
         items = [(rel, absp, inspect_basic_repo(absp, auth.username)) for rel, absp in raw]
 
@@ -107,65 +119,95 @@ class TestUnifiedEndToEnd(unittest.TestCase):
         f_eng.load_scanned(auth, items)
         p_eng.load_scanned(auth, items)
 
-        # 1. Run Fetch
-        f_eng.start_sync()
-        f_eng.wait()
-        f_by = {r.rel_path: r for r in f_eng.repos}
-        self.assertEqual(f_by["team/repo-a"].status, FetchStatus.UPDATED)
-        self.assertEqual(f_by["team/repo-a"].delta_commits, 1)
-        self.assertEqual(f_by["repo-b"].status, FetchStatus.SYNCED)
+        try:
+            # Initially all repos in FETCH are IDLE (no forced global fetch!)
+            f_by = {r.rel_path: r for r in f_eng.repos}
+            self.assertTrue(all(r.status == FetchStatus.IDLE for r in f_eng.repos))
 
-        # 2. Run selective Push ONLY on repo-b
-        p_by = {r.rel_path: r for r in p_eng.repos}
-        self.assertEqual(p_by["repo-b"].ahead_count, 1)
-        p_eng.start_push([p_by["repo-b"].index])
-        p_eng.wait()
-        self.assertEqual(p_by["repo-b"].status, PushStatus.PUSHED)
-        self.assertEqual(p_by["repo-b"].pushed_commits, 1)
-        self.assertEqual(_git(bare_b, "rev-parse", "refs/heads/main"), _git(repo_b, "rev-parse", "HEAD"))
-        self.assertEqual(p_by["team/repo-a"].status, PushStatus.IDLE)
+            # 1. Single-select fetch ONLY repo-a; repo-b and repo-c stay IDLE!
+            queued_a = f_eng.start_sync([f_by["team/repo-a"].index])
+            self.assertEqual(queued_a, 1)
+            f_eng.wait()
 
-        # 3. Verify rendering geometry across Menu, Fetch, and Push screens
-        view = UnifiedViewState(root_name="workspace", root_path=str(self.work))
-        f_stats = f_eng.snapshot_stats()
-        p_stats = p_eng.snapshot_stats(selected_count=1)
-        vis_f = filter_and_sort_fetch(f_eng.repos, FetchSortKey.STATUS, FetchFilterMode.ALL, "")
-        vis_p = filter_and_sort_push(p_eng.repos, PushSortKey.READY, PushFilterMode.ALL, "")
+            self.assertEqual(f_by["team/repo-a"].status, FetchStatus.UPDATED)
+            self.assertEqual(f_by["team/repo-a"].delta_commits, 1)
+            self.assertEqual(f_by["repo-b"].status, FetchStatus.IDLE)
+            self.assertEqual(f_by["repo-c"].status, FetchStatus.IDLE)
+            stats_after_one = f_eng.snapshot_stats()
+            self.assertEqual(stats_after_one["batch_count"], 1)
+            self.assertEqual(stats_after_one["overall_progress"], 1.0)
 
-        for w, h in ((84, 25), (104, 30), (74, 20)):
-            m_lines = _strip_ansi(render_menu_frame(view, f_stats, p_stats, vis_p, w, h)).split("\n")
-            self.assertEqual(len(m_lines), h)
-            for line in m_lines:
-                self.assertEqual(display_width(line), w, f"Menu width mismatch at {w}x{h}: {line!r}")
+            # 2. Non-blocking concurrent single-repo fetch submissions (repo-b then repo-c immediately)
+            q_b = f_eng.start_sync([f_by["repo-b"].index])
+            q_c = f_eng.start_sync([f_by["repo-c"].index])
+            self.assertEqual(q_b, 1)
+            self.assertEqual(q_c, 1)
+            f_eng.wait()
+            self.assertEqual(f_by["repo-b"].status, FetchStatus.SYNCED)
+            self.assertEqual(f_by["repo-c"].status, FetchStatus.SYNCED)
 
-            f_lines = _strip_ansi(render_fetch_frame(vis_f, f_stats, view, w, h)).split("\n")
-            self.assertEqual(len(f_lines), h)
-            for line in f_lines:
-                self.assertEqual(display_width(line), w, f"Fetch width mismatch at {w}x{h}: {line!r}")
+            # 3. Non-blocking concurrent single-repo push submissions (repo-b then repo-c immediately; repo-a stays IDLE)
+            p_by = {r.rel_path: r for r in p_eng.repos}
+            self.assertEqual(p_by["repo-b"].ahead_count, 1)
+            self.assertEqual(p_by["repo-c"].ahead_count, 1)
+            pb = p_eng.start_push([p_by["repo-b"].index])
+            pc = p_eng.start_push([p_by["repo-c"].index])
+            self.assertEqual(pb, 1)
+            self.assertEqual(pc, 1)
+            p_eng.wait()
 
-            view.push.confirm_open = True
-            view.push.confirm_targets = [vis_p[0]]
-            p_lines = _strip_ansi(render_push_frame(vis_p, p_stats, view, w, h)).split("\n")
-            self.assertEqual(len(p_lines), h)
-            for line in p_lines:
-                self.assertEqual(display_width(line), w, f"Push width mismatch at {w}x{h}: {line!r}")
-            view.push.confirm_open = False
+            self.assertEqual(p_by["repo-b"].status, PushStatus.PUSHED)
+            self.assertEqual(p_by["repo-c"].status, PushStatus.PUSHED)
+            self.assertEqual(p_by["team/repo-a"].status, PushStatus.IDLE)
+            self.assertEqual(_git(bare_b, "rev-parse", "refs/heads/main"), _git(repo_b, "rev-parse", "HEAD"))
+            self.assertEqual(_git(bare_c, "rev-parse", "refs/heads/main"), _git(repo_c, "rev-parse", "HEAD"))
 
-        # Static reports
-        sf = render_fetch_static(vis_f, f_stats, view, width=92, no_color=True).split("\n")
-        self.assertEqual(len(sf), 3 + len(vis_f) + 6)
-        for line in sf:
-            self.assertEqual(display_width(line), 92)
+            # 4. Verify rendering dimensions across Menu, Fetch (with checkboxes & IDLE rows), and Push
+            view = UnifiedViewState(root_name="workspace", root_path=str(self.work))
+            view.fetch.marked_indices = {f_by["repo-b"].index}
+            f_stats = f_eng.snapshot_stats(selected_count=1)
+            p_stats = p_eng.snapshot_stats(selected_count=1)
+            vis_f = filter_and_sort_fetch(f_eng.repos, FetchSortKey.STATUS, FetchFilterMode.ALL, "")
+            vis_p = filter_and_sort_push(p_eng.repos, PushSortKey.READY, PushFilterMode.ALL, "")
 
-        sp = render_push_static(vis_p, p_stats, view, width=92, no_color=True).split("\n")
-        self.assertEqual(len(sp), 3 + len(vis_p) + 6)
-        for line in sp:
-            self.assertEqual(display_width(line), 92)
+            for w, h in ((84, 25), (104, 30), (74, 20)):
+                m_lines = _strip_ansi(render_menu_frame(view, f_stats, p_stats, vis_p, w, h)).split("\n")
+                self.assertEqual(len(m_lines), h)
+                for line in m_lines:
+                    self.assertEqual(display_width(line), w, f"Menu width mismatch at {w}x{h}: {line!r}")
+
+                f_lines = _strip_ansi(render_fetch_frame(vis_f, f_stats, view, w, h)).split("\n")
+                self.assertEqual(len(f_lines), h)
+                for line in f_lines:
+                    self.assertEqual(display_width(line), w, f"Fetch width mismatch at {w}x{h}: {line!r}")
+
+                view.push.confirm_open = True
+                view.push.confirm_targets = [vis_p[0]]
+                p_lines = _strip_ansi(render_push_frame(vis_p, p_stats, view, w, h)).split("\n")
+                self.assertEqual(len(p_lines), h)
+                for line in p_lines:
+                    self.assertEqual(display_width(line), w, f"Push width mismatch at {w}x{h}: {line!r}")
+                view.push.confirm_open = False
+
+            sf = render_fetch_static(vis_f, f_stats, view, width=92, no_color=True).split("\n")
+            self.assertEqual(len(sf), 3 + len(vis_f) + 6)
+            for line in sf:
+                self.assertEqual(display_width(line), 92)
+
+            sp = render_push_static(vis_p, p_stats, view, width=92, no_color=True).split("\n")
+            self.assertEqual(len(sp), 3 + len(vis_p) + 6)
+            for line in sp:
+                self.assertEqual(display_width(line), 92)
+        finally:
+            f_eng.cancel()
+            p_eng.cancel()
 
 
 class TestParsersAndCLI(unittest.TestCase):
     def test_auth_and_remote_parsers(self) -> None:
-        u, proto = parse_gh_auth_output("✓ Logged in to github.com account doraemon4u (keyring)\n- Git operations protocol: https")
+        u, proto = parse_gh_auth_output(
+            "✓ Logged in to github.com account doraemon4u (keyring)\n- Git operations protocol: https"
+        )
         self.assertEqual((u, proto), ("doraemon4u", "https"))
         self.assertEqual(
             parse_github_remote("https://github.com/doraemon4u/dsh-singinglab-macOS.git"),
@@ -173,8 +215,9 @@ class TestParsersAndCLI(unittest.TestCase):
         )
 
     def test_cli_flags(self) -> None:
-        args, extra = parse_args(["--fetch", "--github-only", "-j", "6"])
+        args, extra = parse_args(["--fetch", "--all", "--github-only", "-j", "6"])
         self.assertTrue(args.fetch)
+        self.assertTrue(args.auto_fetch_all)
         self.assertTrue(args.github_only)
         self.assertEqual(args.jobs, 6)
         self.assertEqual(extra, [])

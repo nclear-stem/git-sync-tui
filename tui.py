@@ -72,7 +72,13 @@ def filter_and_sort_fetch(
         out.append(r)
 
     if sort_key == FetchSortKey.STATUS:
-        out.sort(key=lambda r: (FETCH_SORT_ORDER.get(r.status, 99), -r.delta_commits, r.rel_path.lower()))
+        out.sort(
+            key=lambda r: (
+                FETCH_SORT_ORDER.get(r.status, 99),
+                -r.behind_count if r.status == FetchStatus.IDLE else -r.delta_commits,
+                r.rel_path.lower(),
+            )
+        )
     elif sort_key == FetchSortKey.NAME:
         out.sort(key=lambda r: r.rel_path.lower())
     elif sort_key == FetchSortKey.DELTA:
@@ -129,7 +135,7 @@ class GitSyncTUI:
         extra_pull_args: Sequence[str] = (),
         github_only: bool = False,
         mine_only: bool = False,
-        scan_only: bool = False,
+        auto_fetch_all: bool = False,
         timeout: float = 120.0,
         max_depth: int | None = None,
         no_color: bool = False,
@@ -138,7 +144,7 @@ class GitSyncTUI:
         self.root_name = os.path.basename(self.root) or self.root
         self.jobs = max(1, jobs)
         self.github_only = github_only
-        self.scan_only = scan_only
+        self.auto_fetch_all = auto_fetch_all
         self.max_depth = max_depth
         self.no_color = no_color
 
@@ -232,13 +238,13 @@ class GitSyncTUI:
                 self._dirty.set()
 
             if (
-                self.view.screen == AppScreen.FETCH
-                and not self.scan_only
+                self.auto_fetch_all
+                and self.view.screen == AppScreen.FETCH
                 and not self._stop
                 and not self.fetch_engine.has_started_once
                 and not self.fetch_engine.running
             ):
-                if self.fetch_engine.start_sync(mode_override=self.view.fetch.mode):
+                if self.fetch_engine.start_sync(mode_override=self.view.fetch.mode) > 0:
                     self._needs_push_refresh = True
 
         threading.Thread(target=worker, daemon=True).start()
@@ -247,15 +253,16 @@ class GitSyncTUI:
         self.view.screen = AppScreen.FETCH
         self.view.menu_idx = 0
         self._dirty.set()
+        # Only auto-fetch ALL if explicitly requested via --all; default is ready for single/multi select!
         if (
-            self._scanned_once
+            self.auto_fetch_all
+            and self._scanned_once
             and not self._scanning
-            and not self.scan_only
             and not self.fetch_engine.has_started_once
             and not self.fetch_engine.running
         ):
-            self.fetch_engine.start_sync(mode_override=self.view.fetch.mode)
-            self._needs_push_refresh = True
+            if self.fetch_engine.start_sync(mode_override=self.view.fetch.mode) > 0:
+                self._needs_push_refresh = True
 
     def _enter_push(self) -> None:
         self.view.screen = AppScreen.PUSH
@@ -267,9 +274,6 @@ class GitSyncTUI:
             self._scan_workspace_async(auto_sync_if_fetch=False)
 
     def _return_to_menu(self) -> None:
-        if self.fetch_engine.running or self.push_engine.running:
-            self._set_toast("wait for running task to finish before switching mode")
-            return
         self.view.screen = AppScreen.MENU
         self._dirty.set()
 
@@ -315,7 +319,7 @@ class GitSyncTUI:
             return
 
         if fv.log_open:
-            if key in ("\x1b", "\r", "\n", " ", "q", "l"):
+            if key in ("\x1b", "q", "l"):
                 fv.log_open = False
                 fv.log_scroll = 0
             elif key in ("j", "\x1b[B", "\x1bOB"):
@@ -326,22 +330,22 @@ class GitSyncTUI:
                 fv.log_scroll += max(4, term_h // 3)
             elif key in ("\x1b[5~", "\x15"):
                 fv.log_scroll = max(0, fv.log_scroll - max(4, term_h // 3))
-            elif key == "r" and visible:
+            elif key in ("\r", "\n", "r") and visible:
                 repo = visible[fv.selected_idx]
-                if self.fetch_engine.running:
-                    self._set_toast("sync already in progress")
-                else:
-                    self.fetch_engine.start_sync([repo.index], mode_override=fv.mode)
+                queued = self.fetch_engine.start_sync([repo.index], mode_override=fv.mode)
+                if queued > 0:
                     self._needs_push_refresh = True
-                    self._set_toast(f"resyncing {repo.repo_name}")
+                    self._set_toast(f"fetching {repo.repo_name} ({fv.mode.label})...")
+                else:
+                    self._set_toast(f"{repo.repo_name} already running")
             elif key == "f" and visible:
                 repo = visible[fv.selected_idx]
-                if self.fetch_engine.running:
-                    self._set_toast("sync already in progress")
-                else:
-                    self.fetch_engine.start_sync([repo.index], mode_override=FetchMode.FETCH)
+                queued = self.fetch_engine.start_sync([repo.index], mode_override=FetchMode.FETCH)
+                if queued > 0:
                     self._needs_push_refresh = True
-                    self._set_toast(f"fetching {repo.repo_name}")
+                    self._set_toast(f"fetch-only {repo.repo_name}...")
+                else:
+                    self._set_toast(f"{repo.repo_name} already running")
             return
 
         step = max(5, (term_h - 10) // 2)
@@ -356,6 +360,9 @@ class GitSyncTUI:
                 self._fetch_pinned = None
                 fv.selected_idx = 0
                 self._set_toast("filters cleared")
+            elif fv.marked_indices:
+                fv.marked_indices.clear()
+                self._set_toast("marks cleared")
             else:
                 self._return_to_menu()
         elif key in ("j", "\x1b[B", "\x1bOB"):
@@ -382,7 +389,64 @@ class GitSyncTUI:
             if visible:
                 fv.selected_idx = len(visible) - 1
                 self._fetch_pinned = visible[fv.selected_idx].index
-        elif key in ("\r", "\n", " ", "l"):
+        elif key == " ":
+            if visible:
+                r = visible[fv.selected_idx]
+                if r.index in fv.marked_indices:
+                    fv.marked_indices.remove(r.index)
+                else:
+                    fv.marked_indices.add(r.index)
+                self._set_toast(f"{len(fv.marked_indices)} marked")
+        elif key == "x":
+            fv.marked_indices.clear()
+            self._set_toast("cleared marks")
+        elif key in ("\r", "\n"):
+            # Single-select (highlighted row) or multi-select (marked rows), non-blocking!
+            if fv.marked_indices:
+                indices = list(fv.marked_indices)
+                fv.marked_indices.clear()
+                queued = self.fetch_engine.start_sync(indices, mode_override=fv.mode)
+                if queued > 0:
+                    self._needs_push_refresh = True
+                    self._set_toast(f"{fv.mode.label} {queued} selected repo(s)...")
+                else:
+                    self._set_toast("selected repo(s) already running")
+            elif visible:
+                repo = visible[fv.selected_idx]
+                queued = self.fetch_engine.start_sync([repo.index], mode_override=fv.mode)
+                if queued > 0:
+                    self._needs_push_refresh = True
+                    self._set_toast(f"{fv.mode.label} {repo.repo_name}...")
+                else:
+                    self._set_toast(f"{repo.repo_name} already running")
+        elif key == "f":
+            # Fetch-only for marked or highlighted single repo (non-blocking)
+            if fv.marked_indices:
+                indices = list(fv.marked_indices)
+                fv.marked_indices.clear()
+                queued = self.fetch_engine.start_sync(indices, mode_override=FetchMode.FETCH)
+                if queued > 0:
+                    self._needs_push_refresh = True
+                    self._set_toast(f"fetch-only {queued} selected repo(s)...")
+            elif visible:
+                repo = visible[fv.selected_idx]
+                queued = self.fetch_engine.start_sync([repo.index], mode_override=FetchMode.FETCH)
+                if queued > 0:
+                    self._needs_push_refresh = True
+                    self._set_toast(f"fetch-only {repo.repo_name}...")
+                else:
+                    self._set_toast(f"{repo.repo_name} already running")
+        elif key == "a":
+            # Optional batch: fetch/pull ALL visible repos
+            if visible:
+                fv.marked_indices.clear()
+                queued = self.fetch_engine.start_sync([r.index for r in visible], mode_override=fv.mode)
+                if queued > 0:
+                    self._needs_push_refresh = True
+                    self._set_toast(f"{fv.mode.label} all ({queued} repos)...")
+                else:
+                    self._set_toast("all visible repos already running")
+        elif key == "l":
             if visible:
                 fv.log_open = True
                 fv.log_scroll = 0
@@ -410,53 +474,38 @@ class GitSyncTUI:
         elif key == "/":
             fv.search_active = True
         elif key == "m":
-            if self.fetch_engine.running:
-                self._set_toast("wait for current sync to finish")
-            else:
-                fv.mode = fv.mode.next_mode()
-                self.fetch_engine.mode = fv.mode
-                self._set_toast(f"mode → {fv.mode.label} (press r to run)")
+            fv.mode = fv.mode.next_mode()
+            self.fetch_engine.mode = fv.mode
+            self._set_toast(f"mode → {fv.mode.label} (press Enter on any repo)")
         elif key == "r":
-            if self.fetch_engine.running:
-                self._set_toast("sync already in progress")
+            if self._scanning or self.fetch_engine.running:
+                self._set_toast("busy — wait before full rescan")
             else:
-                self._fetch_pinned = None
-                fv.selected_idx = 0
-                self.fetch_engine.start_sync(mode_override=fv.mode)
-                self._needs_push_refresh = True
-                self._set_toast(f"syncing all ({fv.mode.label})...")
+                self._set_toast("refreshing repo status...")
+                self._scan_workspace_async(auto_sync_if_fetch=False)
         elif key == "R":
-            if self.fetch_engine.running:
-                self._set_toast("sync already in progress")
+            with self.fetch_engine.lock:
+                failed_ids = [r.index for r in self.fetch_engine.repos if r.status == FetchStatus.FAILED]
+            if not failed_ids:
+                self._set_toast("no failed repos to retry")
             else:
-                with self.fetch_engine.lock:
-                    failed_ids = [r.index for r in self.fetch_engine.repos if r.status == FetchStatus.FAILED]
-                if not failed_ids:
-                    self._set_toast("no failed repos to retry")
-                else:
-                    self.fetch_engine.start_sync(failed_ids, mode_override=fv.mode)
+                queued = self.fetch_engine.start_sync(failed_ids, mode_override=fv.mode)
+                if queued > 0:
                     self._needs_push_refresh = True
-                    self._set_toast(f"retrying {len(failed_ids)} failed repo(s)...")
-        elif key == "f":
-            if self.fetch_engine.running:
-                self._set_toast("sync already in progress")
-            else:
-                fv.mode = FetchMode.FETCH
-                self.fetch_engine.mode = FetchMode.FETCH
-                self.fetch_engine.start_sync(mode_override=FetchMode.FETCH)
-                self._needs_push_refresh = True
-                self._set_toast("fetching all remotes...")
+                    self._set_toast(f"retrying {queued} failed repo(s)...")
 
     def _open_push_confirm(self, targets: list[PushRepoState]) -> None:
         if not targets:
             return
-        if self.push_engine.running:
-            self._set_toast("push already in progress")
+        with self.push_engine.lock:
+            ready_targets = [r for r in targets if r.index not in self.push_engine._in_flight]
+        if not ready_targets:
+            self._set_toast("selected repo(s) already pushing")
             return
         pv = self.view.push
         pv.log_open = False
         pv.confirm_open = True
-        pv.confirm_targets = targets
+        pv.confirm_targets = ready_targets
         pv.commit_prompt_active = False
 
     def _execute_push_confirm(self, dry_run: bool = False, commit_msg: str | None = None) -> None:
@@ -476,10 +525,13 @@ class GitSyncTUI:
         pv.commit_prompt_active = False
         pv.marked_indices.clear()
 
-        if self.push_engine.start_push(indices, dry_run=dry_run, commit_message=commit_msg):
+        queued = self.push_engine.start_push(indices, dry_run=dry_run, commit_message=commit_msg)
+        if queued > 0:
             act = "dry-run" if dry_run else ("commit & push" if commit_msg else "pushing")
-            lbl = pushable[0].repo_name if len(pushable) == 1 else f"{len(pushable)} repos"
+            lbl = pushable[0].repo_name if queued == 1 else f"{queued} repos"
             self._set_toast(f"{act} {lbl} → {pv.target_branch}...")
+        else:
+            self._set_toast("selected repo(s) already pushing")
 
     def _handle_push_key(self, key: str, visible: list[PushRepoState], term_h: int) -> None:
         pv = self.view.push
@@ -590,9 +642,16 @@ class GitSyncTUI:
                 else:
                     pv.marked_indices.add(r.index)
                 self._set_toast(f"{len(pv.marked_indices)} marked")
-        elif key == "a":
+        elif key in ("x", "a"):
             pv.marked_indices.clear()
-            self._set_toast("cleared all marks")
+            self._set_toast("cleared marks")
+        elif key == "R":
+            with self.push_engine.lock:
+                failed = [r for r in self.push_engine.repos if r.status == PushStatus.FAILED]
+            if not failed:
+                self._set_toast("no failed repos to retry")
+            else:
+                self._open_push_confirm(failed)
         elif key in ("\r", "\n"):
             if pv.marked_indices:
                 with self.push_engine.lock:
@@ -690,14 +749,14 @@ class GitSyncTUI:
                     self._dirty.clear()
                     tsize = shutil.get_terminal_size((94, 28))
                     if self.view.screen == AppScreen.MENU:
-                        f_stats = self.fetch_engine.snapshot_stats(is_scanning=self._scanning)
+                        f_stats = self.fetch_engine.snapshot_stats(selected_count=len(self.view.fetch.marked_indices), is_scanning=self._scanning)
                         p_stats = self.push_engine.snapshot_stats(selected_count=len(self.view.push.marked_indices), is_scanning=self._scanning)
                         with self.push_engine.lock:
                             highlights = filter_and_sort_push(list(self.push_engine.repos), PushSortKey.READY, PushFilterMode.READY, "")
                         frame = render_menu_frame(self.view, f_stats, p_stats, highlights, tsize.columns, tsize.lines, no_color=self.no_color)
                     elif self.view.screen == AppScreen.FETCH:
                         vis_f = self._visible_fetch()
-                        f_stats = self.fetch_engine.snapshot_stats(is_scanning=self._scanning)
+                        f_stats = self.fetch_engine.snapshot_stats(selected_count=len(self.view.fetch.marked_indices), is_scanning=self._scanning)
                         frame = render_fetch_frame(vis_f, f_stats, self.view, tsize.columns, tsize.lines, no_color=self.no_color)
                     else:
                         vis_p = self._visible_push()
@@ -767,7 +826,8 @@ def parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("-j", "--jobs", type=int, default=default_jobs, help=f"Concurrent workers (default: {default_jobs}).")
     parser.add_argument("--mine", action="store_true", help="In PUSH view, start filtered to your own GitHub repos.")
     parser.add_argument("--github-only", action="store_true", help="Only include repos with github.com remotes.")
-    parser.add_argument("--scan-only", action="store_true", help="Inspect repos without auto-running fetch on entry.")
+    parser.add_argument("--all", dest="auto_fetch_all", action="store_true", help="Auto-sync ALL repos immediately on entering FETCH view (default: wait for single/multi selection).")
+    parser.add_argument("--scan-only", action="store_true", help="In --static mode, inspect repos without syncing.")
     parser.add_argument("--dry-run", action="store_true", help="With --static --push, run git push --dry-run.")
     parser.add_argument("-c", "--commit-msg", default=None, help="With --static --push, commit dirty changes before pushing.")
     parser.add_argument("--static", "--no-tui", dest="static", action="store_true", help="Print static report to stdout.")
@@ -887,7 +947,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_pull_args=extra_pull_args,
         github_only=args.github_only,
         mine_only=args.mine,
-        scan_only=args.scan_only,
+        auto_fetch_all=args.auto_fetch_all and not args.scan_only,
         timeout=max(5.0, args.timeout),
         max_depth=args.max_depth,
         no_color=no_color,

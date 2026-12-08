@@ -16,8 +16,8 @@
 - **零第三方依赖、免 `pip`**：100% Python 标准库（兼容 Python 3.8+），彻底避开 macOS / Linux PEP 668 限制；通过 `python3 -B` 启动，不产生 `__pycache__` / `.pyc` 缓存。
 - **跨平台通用**：开箱支持 **macOS（Apple Silicon / Intel）** 与 **Linux（Ubuntu / Debian / Arch / Fedora / WSL2）**，`sync.sh` 自动解析软链，可直接软链到 `/usr/local/bin`。
 - **一体化双模式入口（`FETCH` / `PUSH`）**：启动后在模式选择主页一键切换，也可随时按 `b` 返回主菜单互切。
-- **FETCH 并发拉取**：递归发现当前目录下所有有效 Git 仓库（自动跳过 `node_modules` / `.venv` / 构建目录与失效 worktree），实时解析 `git --progress` 进度条，异常/失败项自动置顶，支持 `pull` / `ff-only` / `fetch` 三种模式。
-- **PUSH 手动确认推送**：绝不自动推送；启动时自动检测本机 `gh` / `git` / SSH 登录状态，支持 `Space` 多选勾选、`Enter` 二次确认推到 `main`、`d` 预演 `dry-run`、以及有未提交修改时按 `c` 内联 `commit + push`。在 macOS 上当检测到 `gh` 已登录时，自动为 HTTPS 推送临时绑定 `gh auth git-credential`，避免旧 Keychain 凭据冲突（不修改全局 `~/.gitconfig`）。
+- **FETCH 单选 / 多选 / 全量（非阻塞并发）**：进入 FETCH 后**不再强制全局拉取等待**；移动光标按 `Enter` 即可单选拉取指定仓库，`Space` 可勾选多个批量拉取，也可按 `a` 一键全量同步。后台采用常驻并发队列，某个仓库正在拉取时可继续自由选中下一个仓库入队，支持 `pull` / `ff-only` / `fetch` 三种模式。
+- **PUSH 单选 / 多选确认推送（非阻塞并发）**：绝不自动推送；启动时自动检测本机 `gh` / `git` / SSH 登录状态，光标单选或 `Space` 多选后按 `Enter` 弹出确认框推到 `main`（推完前也可直接操作下一个仓库入队），支持 `d` 预演 `dry-run` 与 `c` 内联 `commit + push`。双账号环境下，本人 `gh` 账号仓库自动绑定 `gh auth git-credential`，其他 owner 仓库保留系统 credential helper 并将 `gh` 作为回退。
 - **视觉美学**：参考 ASCII Magic `coverage-report` 的 GitHub Dark 24-bit TrueColor 配色与圆角表格排版，支持中英文路径宽字符精确对齐与终端窗口实时缩放。
 
 ---
@@ -66,10 +66,11 @@ alias git-sync="$HOME/git-sync-tui/sync.sh"
 git-sync
 
 # 命令行直达指定功能
-git-sync --fetch              # 直达 FETCH（pull）
-git-sync --ff-only            # 直达 FETCH（pull --ff-only，推荐防并发 merge 冲突）
+git-sync --fetch              # 直达 FETCH 界面（按 Enter 单选拉取，按 a 全量同步）
+git-sync --fetch --all        # 直达 FETCH 并立即全量并发同步全部仓库
+git-sync --ff-only            # 直达 FETCH（pull --ff-only 模式，防并发 merge 冲突）
 git-sync --fetch-only         # 直达 FETCH（仅 fetch 云端元数据，不改本地文件）
-git-sync --push               # 直达 PUSH 手动勾选推送界面
+git-sync --push               # 直达 PUSH 单选/多选推送界面
 git-sync --push --mine        # 直达 PUSH 并仅显示当前 gh 登录账号名下的仓库
 
 # 指定目标目录或单个仓库
@@ -99,25 +100,30 @@ JOBS=8 git-sync --ff-only --static
 | 按键 | 功能 |
 |---|---|
 | `↑` / `↓`、`j` / `k`、`PgUp` / `PgDn`、`g` / `G` | 列表移动与翻页 |
-| `Enter` / `Space` / `l` | 打开当前仓库的日志与新增 commit 详情面板（面板内按 `r` / `f` 可单独操作） |
-| `s` | 切换排序：`status ▲`（失败/警告置顶）→ `name ▲` → `delta ▼` → `time ▼` |
+| `Enter` | 拉取当前高亮的**单个仓库**（或所有 `[✓]` 勾选仓库），非阻塞并发入队 |
+| `Space` / `x` | 多选勾选 `[✓]` / 清空勾选 |
+| `f` | 对当前单个/勾选仓库执行 `fetch-only`（不改动本地工作区） |
+| `a` | 拉取**全部**当前可见仓库（需要全局批量同步时手动触发） |
+| `l` | 打开当前仓库的日志与新增 commit 详情面板（面板内 `Enter`/`r` 重拉，`f` 仅 fetch） |
+| `m` | 切换模式：`pull` → `ff-only` → `fetch` |
+| `s` | 切换排序：`status ▲`（失败/进行中/更新置顶）→ `name ▲` → `delta ▼` → `time ▼` |
 | `Tab` 或 `1`-`5` | 过滤：`all` / `updated` / `failed` / `warn` / `dirty` |
 | `/` | 实时搜索仓库名、分支或状态（`Enter` 确认，`Esc` 清空） |
-| `m` | 切换模式：`pull` → `ff-only` → `fetch` |
-| `r` / `R` / `f` | 重跑全部 / 仅重试失败项 / 全量 fetch-only |
-| `b` / `Esc` | 返回模式选择主页 |
+| `R` / `r` | 仅重试失败项 / 刷新仓库列表状态 |
+| `b` / `Esc` | 返回模式选择主页（可在后台任务执行时随时切回） |
 | `q` / `Ctrl+C` | 安全中止后台任务并退出（有失败项返回退出码 `1`） |
 
 ### PUSH 界面（本地 → GitHub `main`）
 | 按键 | 功能 |
 |---|---|
 | `↑` / `↓`、`j` / `k`、`PgUp` / `PgDn` | 列表移动与翻页 |
-| `Space` / `a` | 多选勾选 `[✓]` / 清空勾选（未勾选时针对当前高亮仓库） |
-| `Enter` | 打开 **Push 确认框**（框内 `Enter`/`y` 推送到 `main`，`d` 跑 `dry-run`，`c` 输入 commit msg 先提交再推，`Esc` 取消） |
+| `Space` / `x` | 多选勾选 `[✓]` / 清空勾选（未勾选时针对当前高亮单个仓库） |
+| `Enter` | 打开 **Push 确认框**（框内 `Enter`/`y` 非阻塞并发推送到 `main`，`d` 跑 `dry-run`，`c` 输入 commit msg 先提交再推，`Esc` 取消） |
 | `l` | 查看当前仓库的 remote、未推送 commits、脏文件列表与 push 输出日志 |
+| `R` / `r` | 重试失败仓库 / 刷新登录状态与 ahead/dirty |
 | `s` | 切换排序：`ready ▲`（异常/领先/脏文件/本人仓库置顶）→ `name ▲` → `ahead ▼` → `dirty ▼` |
 | `Tab` 或 `1`-`5` | 过滤：`all` / `mine`（本人仓库）/ `ready` / `ahead` / `dirty` |
-| `/` / `r` | 实时搜索 / 刷新登录状态与 ahead/dirty |
+| `/` | 实时搜索 |
 | `b` / `Esc` | 返回模式选择主页 |
 | `q` / `Ctrl+C` | 退出 |
 

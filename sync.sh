@@ -4,10 +4,11 @@
 # =============================================================================
 # Usage:
 #   ./git-sync-tui/sync.sh                  # Launch mode selector: choose [1] FETCH or [2] PUSH
-#   ./git-sync-tui/sync.sh --fetch          # Jump directly to FETCH (pull/fetch) dashboard
-#   ./git-sync-tui/sync.sh --ff-only        # Jump directly to FETCH in --ff-only mode
-#   ./git-sync-tui/sync.sh --fetch-only     # Jump directly to FETCH in fetch-only mode
-#   ./git-sync-tui/sync.sh --push           # Jump directly to PUSH (select & push → main)
+#   ./git-sync-tui/sync.sh --fetch          # Enter FETCH view (single/multi-select with Enter, 'a' for all)
+#   ./git-sync-tui/sync.sh --fetch --all    # Enter FETCH view and immediately sync all repos
+#   ./git-sync-tui/sync.sh --ff-only        # Enter FETCH in --ff-only mode
+#   ./git-sync-tui/sync.sh --fetch-only     # Enter FETCH in fetch-only mode
+#   ./git-sync-tui/sync.sh --push           # Enter PUSH view (single/multi-select & push → main)
 #   ./git-sync-tui/sync.sh --push --mine    # PUSH view filtered to your own GitHub repos
 #   ./git-sync-tui/sync.sh <repo_dir>       # Target a specific directory or repository
 # =============================================================================

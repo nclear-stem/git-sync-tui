@@ -109,6 +109,7 @@ class FetchViewState:
     search_active: bool = False
     selected_idx: int = 0
     scroll_offset: int = 0
+    marked_indices: set[int] = field(default_factory=set)
     log_open: bool = False
     log_scroll: int = 0
 
@@ -222,21 +223,21 @@ def render_menu_frame(
     g.text(x_right_col, y_f, truncate_right("origin → local", W - x_right_col - 2), "2", bg_f)
 
     if y_f + 1 < y_div:
-        desc_f = f"并发拉取云端最新提交到本地（pull / ff-only / fetch-only · jobs:{view.fetch.jobs}）"
+        desc_f = f"单选/多选仓库拉取更新，或按 a 全量同步（pull / ff-only / fetch · jobs:{view.fetch.jobs}）"
         g.text(x_act, y_f + 1, truncate_right(desc_f, W - x_act - 3), "1", bg_f)
 
     if y_f + 2 < y_div:
         fetch_ratio = (
             fetch_stats["overall_progress"]
-            if fetch_stats["done"] > 0
+            if fetch_stats["batch_count"] > 0
             else (0.0 if scanning else (1.0 if total > 0 else 0.0))
         )
         fetch_col = "3" if scanning else ("2" if fetch_stats["failed"] == 0 else "5")
         g.draw_bar(x_act, y_f + 2, bar_w, fetch_ratio, fetch_col, bg_f)
         if scanning:
             meta_f = "scanning workspace..."
-        elif fetch_stats["done"] > 0:
-            meta_f = f"{fetch_stats['ok']}/{total} synced · +{fetch_stats['total_commits']} commits"
+        elif fetch_stats["batch_count"] > 0:
+            meta_f = f"{fetch_stats['ok']}/{fetch_stats['batch_count']} synced · +{fetch_stats['total_commits']} commits"
         else:
             meta_f = f"{total} repos ready · {dirty_repos} dirty"
         g.text(x_act + bar_w + 2, y_f + 2, truncate_right(meta_f, W - (x_act + bar_w + 4)), "1", bg_f)
@@ -263,7 +264,7 @@ def render_menu_frame(
         g.text(x_right_col, y_p, truncate_right(f"local → {view.push.target_branch}", W - x_right_col - 2), "6", bg_p)
 
     if y_p + 1 < y_div:
-        desc_p = "手动勾选目标仓库并 Enter 确认推送到 GitHub main（支持 commit + dry-run）"
+        desc_p = "单选/多选仓库并 Enter 确认推送到 GitHub main（非阻塞 · commit + dry-run）"
         g.text(x_act, y_p + 1, truncate_right(desc_p, W - x_act - 3), "1", bg_p)
 
     if y_p + 2 < y_div:
@@ -367,6 +368,7 @@ def render_menu_frame(
 class _FetchCols:
     width: int
     x_cursor: int
+    x_check: int
     x_repo: int
     w_repo: int
     x_branch: int
@@ -381,17 +383,18 @@ class _FetchCols:
 
 
 def _fetch_cols(width: int, interactive: bool) -> _FetchCols:
-    w = max(70, width)
+    w = max(72, width)
     x_cursor = 2
-    x_repo = 4 if interactive else 2
+    x_check = 3
+    x_repo = 7 if interactive else 2
     x_mark = w - 3
-    show_time = w >= 78
-    if w < 78:
+    show_time = w >= 80
+    if w < 80:
         w_bar = 14
-    elif w <= 90:
-        w_bar = 18 + max(0, (w - 82) // 2)
+    elif w <= 92:
+        w_bar = 18 + max(0, (w - 84) // 2)
     else:
-        w_bar = min(32, 22 + (w - 90) // 4)
+        w_bar = min(30, 22 + (w - 92) // 4)
     x_bar = x_mark - 1 - w_bar
     x_state = x_bar - 2 - 6
     if show_time:
@@ -400,20 +403,21 @@ def _fetch_cols(width: int, interactive: bool) -> _FetchCols:
     else:
         x_time = x_state
         x_delta = x_state - 2 - 5
-    w_branch = 12 if w >= 106 else (10 if w >= 92 else 8)
+    w_branch = 12 if w >= 108 else (10 if w >= 94 else 8)
     x_branch = x_delta - 1 - w_branch
     w_repo = max(14, x_branch - x_repo - 1)
-    return _FetchCols(w, x_cursor, x_repo, w_repo, x_branch, w_branch, x_delta, x_time, show_time, x_state, x_bar, w_bar, x_mark)
+    return _FetchCols(w, x_cursor, x_check, x_repo, w_repo, x_branch, w_branch, x_delta, x_time, show_time, x_state, x_bar, w_bar, x_mark)
 
 
 def _fetch_status_color(st: FetchStatus) -> str:
     return {
+        FetchStatus.IDLE: "1",
         FetchStatus.SYNCED: "2",
         FetchStatus.UPDATED: "9",
         FetchStatus.WARN: "4",
         FetchStatus.FAILED: "5",
         FetchStatus.RUNNING: "3",
-        FetchStatus.QUEUED: "7",
+        FetchStatus.QUEUED: "3",
     }[st]
 
 
@@ -431,6 +435,7 @@ def _draw_fetch_row(
     repo: FetchRepoState,
     cols: _FetchCols,
     selected: bool,
+    marked: bool,
     interactive: bool,
 ) -> None:
     bg = "s" if (selected and interactive) else None
@@ -438,6 +443,7 @@ def _draw_fetch_row(
         g.fill_row_bg(1, cols.width - 2, y, bg)
     if interactive:
         g.text(cols.x_cursor, y, "▸" if selected else " ", "3" if selected else "1", bg, bold=selected)
+        g.text(cols.x_check, y, "[✓]" if marked else "[ ]", "2" if marked else "7", bg, bold=marked)
 
     fitted = truncate_left(repo.rel_path, cols.w_repo)
     if "/" in fitted:
@@ -455,9 +461,14 @@ def _draw_fetch_row(
         g.text(cx_b, y, "*", "4", bg)
 
     # Delta
-    if repo.status == FetchStatus.QUEUED:
-        d_txt, d_col = "    ·", "7"
-    elif repo.status == FetchStatus.RUNNING:
+    if repo.status == FetchStatus.IDLE:
+        if not repo.remote_name:
+            d_txt, d_col = "   --", "4"
+        elif repo.behind_count > 0:
+            d_txt, d_col = f"↓{repo.behind_count}".rjust(5), "9"
+        else:
+            d_txt, d_col = "    ·", "7"
+    elif repo.status in (FetchStatus.QUEUED, FetchStatus.RUNNING):
         d_txt, d_col = "  ...", "3"
     elif repo.status == FetchStatus.FAILED:
         d_txt, d_col = "  err", "5"
@@ -476,24 +487,39 @@ def _draw_fetch_row(
         t_col = "3" if repo.status == FetchStatus.RUNNING else ("4" if repo.elapsed >= 5.0 else "1")
         g.text(cols.x_time, y, t_txt, t_col, bg)
 
-    if repo.status == FetchStatus.FAILED:
+    bar_ratio = repo.progress
+    bar_col = _fetch_status_color(repo.status)
+
+    if repo.status == FetchStatus.IDLE:
+        if not repo.remote_name:
+            st_txt, st_col, bar_ratio, bar_col = "  SKIP", "4", 0.0, "4"
+        elif repo.behind_count > 0:
+            st_txt, st_col = "BEHIND", "9"
+            bar_ratio, bar_col = min(0.80, 0.35 + 0.08 * repo.behind_count), "9"
+        else:
+            st_txt, st_col, bar_ratio, bar_col = " READY", "1", 0.0, "8"
+    elif repo.status == FetchStatus.QUEUED:
+        st_txt, st_col, bar_ratio, bar_col = "  WAIT", "3", 0.08, "3"
+    elif repo.status == FetchStatus.FAILED:
         st_txt, st_col = "  FAIL", "5"
     elif repo.status == FetchStatus.WARN:
         st_txt, st_col = ("  SKIP" if repo.delta_kind == "skip" else "  WARN"), "4"
-    elif repo.status == FetchStatus.QUEUED:
-        st_txt, st_col = "  0.0%", "7"
     else:
         st_txt, st_col = f"{max(0.0, min(100.0, repo.progress * 100.0)):5.1f}%", _fetch_status_color(repo.status)
 
     g.text(cols.x_state, y, st_txt, st_col, bg)
-    g.draw_bar(cols.x_bar, y, cols.w_bar, repo.progress, _fetch_status_color(repo.status), bg)
+    g.draw_bar(cols.x_bar, y, cols.w_bar, bar_ratio, bar_col, bg)
 
     if repo.status == FetchStatus.FAILED:
         g.text(cols.x_mark, y, "!", "5", bg, bold=True)
-    elif repo.status == FetchStatus.WARN:
+    elif repo.status == FetchStatus.WARN or (repo.status == FetchStatus.IDLE and not repo.remote_name):
         g.text(cols.x_mark, y, "~", "4", bg)
     elif repo.status == FetchStatus.UPDATED:
         g.text(cols.x_mark, y, "+", "9", bg)
+    elif repo.status == FetchStatus.IDLE and repo.behind_count > 0:
+        g.text(cols.x_mark, y, "↓", "9", bg)
+    elif repo.status == FetchStatus.RUNNING:
+        g.text(cols.x_mark, y, "◌", "3", bg)
 
 
 def _draw_fetch_log_drawer(g: Grid, repo: FetchRepoState, fv: FetchViewState, width: int, height: int) -> None:
@@ -604,7 +630,16 @@ def render_fetch_frame(
             idx = fv.scroll_offset + row_i
             if idx >= n:
                 break
-            _draw_fetch_row(g, 3 + row_i, repos[idx], cols, selected=(idx == fv.selected_idx), interactive=True)
+            r = repos[idx]
+            _draw_fetch_row(
+                g,
+                3 + row_i,
+                r,
+                cols,
+                selected=(idx == fv.selected_idx),
+                marked=(r.index in fv.marked_indices),
+                interactive=True,
+            )
 
     g.hline(1, W - 2, y_div, "─", "8")
     if n > vp:
@@ -613,35 +648,50 @@ def render_fetch_frame(
 
     y_tot = y_div + 1
     g.text(cols.x_repo, y_tot, "TOTAL", "0", bold=True)
-    if cols.w_repo >= 18:
-        g.text(cols.x_repo + 7, y_tot, truncate_right(f"{stats['done']}/{stats['total']} done", cols.w_repo - 7), "1")
-    g.text(cols.x_branch, y_tot, truncate_right(f"{stats['ok']} ok", cols.w_branch), "2" if stats["failed"] == 0 else "0")
+    if cols.w_repo >= 16:
+        mid_lbl = (
+            f"{stats['done']}/{stats['batch_count']} ran"
+            if stats["batch_count"] > 0
+            else f"{stats['total']} repos"
+        )
+        g.text(cols.x_repo + 7, y_tot, truncate_right(mid_lbl, cols.w_repo - 7), "1")
+    br_tot = f"{stats['selected']} marked" if stats["selected"] > 0 else f"{stats['ok']} ok"
+    g.text(cols.x_branch, y_tot, truncate_right(br_tot, cols.w_branch), "2" if (stats["selected"] > 0 or stats["failed"] == 0) else "0")
     tot_d = f"+{stats['total_commits']}" if stats["total_commits"] > 0 else "=0"
     g.text(cols.x_delta, y_tot, tot_d.rjust(5), "9" if stats["total_commits"] > 0 else "1")
     if cols.show_time:
         g.text(cols.x_time, y_tot, _format_elapsed(stats["elapsed"], active=stats["is_running"]), "0")
 
-    tot_col = "3" if (stats["is_running"] or stats["is_scanning"]) else ("5" if stats["failed"] > 0 else ("9" if stats["warn"] > 0 else "2"))
-    g.text(cols.x_state, y_tot, f"{stats['overall_progress'] * 100.0:5.1f}%", tot_col, bold=True)
-    g.draw_bar(cols.x_bar, y_tot, cols.w_bar, stats["overall_progress"], tot_col)
+    if stats["batch_count"] > 0:
+        tot_col = "3" if (stats["is_running"] or stats["is_scanning"]) else ("5" if stats["failed"] > 0 else ("9" if stats["warn"] > 0 else "2"))
+        g.text(cols.x_state, y_tot, f"{stats['overall_progress'] * 100.0:5.1f}%", tot_col, bold=True)
+        g.draw_bar(cols.x_bar, y_tot, cols.w_bar, stats["overall_progress"], tot_col)
+    else:
+        g.text(cols.x_state, y_tot, " READY", "2", bold=True)
+        g.draw_bar(cols.x_bar, y_tot, cols.w_bar, 0.0, "8")
 
     y_v = y_div + 3
     if stats["is_scanning"]:
         g.text(2, y_v, "◌", "3", bold=True)
         g.text(4, y_v, truncate_right(f"scanning {view.root_path}...", W - 6), "3")
     elif stats["is_running"]:
-        msg = f"syncing {stats['done']}/{stats['total']} ({stats['running']} active) · {stats['updated']} updated · {stats['failed']} failed"
+        msg = (
+            f"syncing {stats['done']}/{stats['batch_count']} ({stats['running']} active) "
+            f"· {stats['updated']} updated · {stats['failed']} failed · Enter to queue more"
+        )
         g.text(2, y_v, "◌", "3", bold=True)
         g.text(4, y_v, truncate_right(msg, W - 6), "3")
-    elif stats["done"] == 0:
-        g.text(2, y_v, "○", "1")
-        g.text(4, y_v, truncate_right(f"ready · {stats['total']} repos ({stats['dirty']} dirty) — press r to sync", W - 6), "1")
+    elif stats["batch_count"] == 0:
+        msg = f"ready · {stats['total']} repos ({stats['dirty']} dirty) — Enter fetch selected · Space mark · a fetch all"
+        g.text(2, y_v, "○", "2")
+        g.text(4, y_v, truncate_right(msg, W - 6), "1")
     elif stats["failed"] == 0:
-        msg = f"all synced: {stats['ok']}/{stats['total']} ok, {stats['updated']} updated (+{stats['total_commits']}), {stats['warn']} warn in {stats['elapsed']:.1f}s"
+        scope = "all" if stats["batch_count"] == stats["total"] else f"{stats['batch_count']} selected"
+        msg = f"synced {scope}: {stats['ok']}/{stats['batch_count']} ok, {stats['updated']} updated (+{stats['total_commits']}) in {stats['elapsed']:.1f}s"
         g.text(2, y_v, "✓", "2", bold=True)
         g.text(4, y_v, truncate_right(msg, W - 6), "2")
     else:
-        msg = f"sync finished with {stats['failed']} failure(s), {stats['ok']}/{stats['total']} ok ({stats['health_ratio'] * 100.0:.1f}%)"
+        msg = f"finished with {stats['failed']} failure(s), {stats['ok']}/{stats['batch_count']} ok ({stats['health_ratio'] * 100.0:.1f}%) · l log · R retry"
         g.text(2, y_v, "✗", "5", bold=True)
         g.text(4, y_v, truncate_right(msg, W - 6), "5")
 
@@ -666,7 +716,7 @@ def render_fetch_frame(
         cx = g.text(2, y_k, f'search: "{fv.search_query}" ', "9")
         g.text(cx, y_k, f"({n} matched · Esc clear)", "7")
     else:
-        g.text(2, y_k, truncate_right("↑↓/jk · Enter log · s sort · Tab filter · / find · r sync · R retry · m mode · b menu · q", W - 4), "7")
+        g.text(2, y_k, truncate_right("↑↓/jk · Space mark · Enter fetch · a all · l log · m mode · s sort · / find · b menu · q", W - 4), "7")
 
     if fv.log_open and n > 0:
         _draw_fetch_log_drawer(g, repos[fv.selected_idx], fv, W, H)
@@ -704,7 +754,7 @@ def render_fetch_static(
         g.text(cols.x_repo, 3, "no git repositories found", "1")
     else:
         for i, r in enumerate(repos):
-            _draw_fetch_row(g, 3 + i, r, cols, selected=False, interactive=False)
+            _draw_fetch_row(g, 3 + i, r, cols, selected=False, marked=False, interactive=False)
 
     y_div = 3 + body
     g.hline(1, W - 2, y_div, "─", "8")
@@ -715,20 +765,24 @@ def render_fetch_static(
     g.text(cols.x_delta, y_tot, tot_d.rjust(5), "9" if stats["total_commits"] > 0 else "1")
     if cols.show_time:
         g.text(cols.x_time, y_tot, _format_elapsed(stats["elapsed"]), "0")
-    tot_col = "5" if stats["failed"] > 0 else ("9" if stats["warn"] > 0 else "2")
-    g.text(cols.x_state, y_tot, f"{stats['overall_progress'] * 100.0:5.1f}%", tot_col, bold=True)
-    g.draw_bar(cols.x_bar, y_tot, cols.w_bar, stats["overall_progress"], tot_col)
+    if stats["batch_count"] > 0:
+        tot_col = "5" if stats["failed"] > 0 else ("9" if stats["warn"] > 0 else "2")
+        g.text(cols.x_state, y_tot, f"{stats['overall_progress'] * 100.0:5.1f}%", tot_col, bold=True)
+        g.draw_bar(cols.x_bar, y_tot, cols.w_bar, stats["overall_progress"], tot_col)
+    else:
+        g.text(cols.x_state, y_tot, " READY", "2", bold=True)
+        g.draw_bar(cols.x_bar, y_tot, cols.w_bar, 0.0, "8")
 
     y_v = y_div + 3
-    if stats["done"] == 0:
+    if stats["batch_count"] == 0:
         g.text(2, y_v, "○", "1")
         g.text(4, y_v, truncate_right(f"ready · {stats['total']} repositories ({stats['dirty']} dirty)", W - 6), "1")
     elif stats["failed"] == 0:
         g.text(2, y_v, "✓", "2", bold=True)
-        g.text(4, y_v, truncate_right(f"all synced: {stats['ok']}/{stats['total']} ok (+{stats['total_commits']}) in {stats['elapsed']:.1f}s", W - 6), "2")
+        g.text(4, y_v, truncate_right(f"synced {stats['ok']}/{stats['batch_count']} ok (+{stats['total_commits']}) in {stats['elapsed']:.1f}s", W - 6), "2")
     else:
         g.text(2, y_v, "✗", "5", bold=True)
-        g.text(4, y_v, truncate_right(f"sync finished with {stats['failed']} failure(s), {stats['ok']}/{stats['total']} ok", W - 6), "5")
+        g.text(4, y_v, truncate_right(f"sync finished with {stats['failed']} failure(s), {stats['ok']}/{stats['batch_count']} ok", W - 6), "5")
 
     y_leg = y_div + 4
     cx = g.text(2, y_leg, "legend:", "1") + 1
@@ -1142,7 +1196,7 @@ def render_push_frame(
         g.text(4, y_v, truncate_right(auth.error or "not logged in to gh or git", W - 6), "5")
     elif stats["is_running"]:
         g.text(2, y_v, "◌", "3", bold=True)
-        g.text(4, y_v, truncate_right(f"pushing to origin/{pv.target_branch} ({stats['running']} active) · {stats['elapsed']:.1f}s", W - 6), "3")
+        g.text(4, y_v, truncate_right(f"pushing to origin/{pv.target_branch} ({stats['running']} active) · {stats['elapsed']:.1f}s · Enter to queue more", W - 6), "3")
     elif stats["failed"] > 0:
         g.text(2, y_v, "✗", "5", bold=True)
         g.text(4, y_v, truncate_right(f"push finished with {stats['failed']} failure(s) · {stats['pushed'] + stats['up2date']} succeeded (press l for log)", W - 6), "5")
