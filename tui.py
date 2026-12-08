@@ -795,12 +795,25 @@ class GitSyncTUI:
 def _resolve_root(explicit_root: str | None) -> str:
     if explicit_root is not None:
         return os.path.abspath(explicit_root)
+
     cwd = os.path.abspath(os.getcwd())
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    if cwd == script_dir and not discover_repos(cwd, max_depth=2):
-        parent = os.path.dirname(cwd)
-        if parent and parent != cwd and discover_repos(parent, max_depth=2):
-            return parent
+    cwd_real = os.path.realpath(cwd)
+    script_dir = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+
+    # When launched with no directory arg from inside git-sync-tui itself (which is also
+    # a git repo once cloned/initialized), automatically step up to the parent directory
+    # if sibling repositories exist there. Pass `.` explicitly to target only git-sync-tui.
+    if cwd_real == script_dir:
+        own_repos = discover_repos(cwd, max_depth=2)
+        only_self = (not own_repos) or (
+            len(own_repos) == 1 and os.path.realpath(own_repos[0][1]) == script_dir
+        )
+        if only_self:
+            parent = os.path.dirname(cwd)
+            if parent and parent != cwd:
+                parent_repos = discover_repos(parent, max_depth=2)
+                if any(os.path.realpath(p) != script_dir for _, p in parent_repos):
+                    return parent
     return cwd
 
 

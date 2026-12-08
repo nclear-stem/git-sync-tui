@@ -30,7 +30,7 @@ from renderer import (
     render_push_frame,
     render_push_static,
 )
-from tui import filter_and_sort_fetch, filter_and_sort_push, parse_args
+from tui import _resolve_root, filter_and_sort_fetch, filter_and_sort_push, parse_args
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -226,6 +226,26 @@ class TestParsersAndCLI(unittest.TestCase):
         self.assertTrue(args2.push)
         self.assertTrue(args2.mine)
         self.assertEqual(args2.branch, "main")
+
+    def test_resolve_root_steps_up_when_run_inside_self_repo(self) -> None:
+        import os
+
+        tool_dir = os.path.dirname(os.path.abspath(__file__))
+        parent_dir = os.path.dirname(tool_dir)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tool_dir)
+            # Explicit "." stays strictly on tool_dir
+            self.assertEqual(os.path.realpath(_resolve_root(".")), os.path.realpath(tool_dir))
+            # Implicit None steps up to parent when sibling repos exist in parent
+            siblings = [
+                p for _, p in discover_repos(parent_dir, max_depth=2)
+                if os.path.realpath(p) != os.path.realpath(tool_dir)
+            ]
+            if siblings:
+                self.assertEqual(os.path.realpath(_resolve_root(None)), os.path.realpath(parent_dir))
+        finally:
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":
