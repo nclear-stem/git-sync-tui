@@ -419,7 +419,13 @@ class PushEngine:
             and repo.remote_url.lower().startswith(("http://", "https://"))
         ):
             gh_helper = f"!{shlex.quote(self.auth.gh_bin)} auth git-credential"
-            cmd.extend(["-c", "credential.helper=", "-c", f"credential.helper={gh_helper}"])
+            if repo.is_owned:
+                # Repo belongs to the active `gh` user: prioritize `gh` over any stale keychain entry.
+                cmd.extend(["-c", "credential.helper=", "-c", f"credential.helper={gh_helper}"])
+            else:
+                # Different owner: keep existing git credential helper first (e.g. dual-account keychain)
+                # and append `gh` as fallback for fresh machines where only `gh` is logged in.
+                cmd.extend(["-c", f"credential.helper={gh_helper}"])
         cmd.extend(push_args)
 
         with self.lock:

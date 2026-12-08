@@ -336,7 +336,10 @@ class FetchEngine:
             and repo.remote_url.lower().startswith(("http://", "https://"))
         ):
             gh_helper = f"!{shlex.quote(self.auth.gh_bin)} auth git-credential"
-            cmd.extend(["-c", "credential.helper=", "-c", f"credential.helper={gh_helper}"])
+            if repo.is_owned:
+                cmd.extend(["-c", "credential.helper=", "-c", f"credential.helper={gh_helper}"])
+            else:
+                cmd.extend(["-c", f"credential.helper={gh_helper}"])
         cmd.extend(sub)
         return cmd, "git " + " ".join(sub)
 
