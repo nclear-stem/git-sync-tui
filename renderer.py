@@ -157,6 +157,7 @@ def render_menu_frame(
     width: int,
     height: int,
     no_color: bool = False,
+    transparent: bool = True,
 ) -> str:
     """Render coverage-report styled mode selector screen (FETCH vs PUSH)."""
     W = max(72, width)
@@ -190,9 +191,10 @@ def render_menu_frame(
         g.text(cx, 0, auth_txt + " ", auth_col)
 
     # Header columns
-    x_mode = 4
-    x_act = 17
-    x_right_col = max(x_act + 24, W - 24)
+    x_cursor = 4 if transparent else 2
+    x_mode = 6 if transparent else 4
+    x_act = 18 if transparent else 17
+    x_right_col = max(x_act + 24, W - (21 if transparent else 24))
     g.text(x_mode, 1, "Mode", "0", bold=True)
     g.text(x_act, 1, "Operation", "0", bold=True)
     g.text(x_right_col, 1, "Direction", "0", bold=True)
@@ -200,17 +202,21 @@ def render_menu_frame(
 
     footer_rows = 7
     y_div = H - footer_rows
-    bar_w = min(32, max(16, W - 48))
+    bar_w = min(30, max(16, W - 50))
+    card_right_pad = 5 if transparent else 3
 
-    # Option 1: FETCH card (rows 4..6)
+    # Option 1: FETCH card
     sel_fetch = view.menu_idx == 0
-    bg_f = "s" if sel_fetch else None
+    bg_f = ("s" if (sel_fetch and not transparent) else None)
     y_f = 4
-    if bg_f:
-        for ry in range(y_f, min(y_div, y_f + 3)):
-            g.fill_row_bg(1, W - 2, ry, bg_f)
+    if sel_fetch:
+        if transparent and y_f + 3 < y_div:
+            g.box(2, y_f - 1, W - 4, 5, fg="2")
+        elif bg_f:
+            for ry in range(y_f, min(y_div, y_f + 3)):
+                g.fill_row_bg(1, W - 2, ry, bg_f)
 
-    g.text(2, y_f, "▸" if sel_fetch else " ", "3", bg_f, bold=True)
+    g.text(x_cursor, y_f, "▸" if sel_fetch else " ", "2" if sel_fetch else "1", bg_f, bold=True)
     g.text(x_mode, y_f, "[1] FETCH", "2" if sel_fetch else "0", bg_f, bold=True)
     g.text(
         x_act,
@@ -220,11 +226,11 @@ def render_menu_frame(
         bg_f,
         bold=sel_fetch,
     )
-    g.text(x_right_col, y_f, truncate_right("origin → local", W - x_right_col - 2), "2", bg_f)
+    g.text(x_right_col, y_f, truncate_right("origin → local", W - x_right_col - card_right_pad), "2", bg_f)
 
     if y_f + 1 < y_div:
-        desc_f = f"单选/多选仓库拉取更新，或按 a 全量同步（pull / ff-only / fetch · jobs:{view.fetch.jobs}）"
-        g.text(x_act, y_f + 1, truncate_right(desc_f, W - x_act - 3), "1", bg_f)
+        desc_f = f"单选/多选拉取更新，或按 a 全量同步（pull / ff-only / fetch · j:{view.fetch.jobs}）"
+        g.text(x_act, y_f + 1, truncate_right(desc_f, W - x_act - card_right_pad), "1", bg_f)
 
     if y_f + 2 < y_div:
         fetch_ratio = (
@@ -240,18 +246,21 @@ def render_menu_frame(
             meta_f = f"{fetch_stats['ok']}/{fetch_stats['batch_count']} synced · +{fetch_stats['total_commits']} commits"
         else:
             meta_f = f"{total} repos ready · {dirty_repos} dirty"
-        g.text(x_act + bar_w + 2, y_f + 2, truncate_right(meta_f, W - (x_act + bar_w + 4)), "1", bg_f)
+        g.text(x_act + bar_w + 2, y_f + 2, truncate_right(meta_f, W - (x_act + bar_w + card_right_pad + 1)), "1", bg_f)
 
-    # Option 2: PUSH card (rows 8..10)
+    # Option 2: PUSH card
     sel_push = view.menu_idx == 1
-    bg_p = "s" if sel_push else None
-    y_p = 8
+    bg_p = ("s" if (sel_push and not transparent) else None)
+    y_p = 9 if transparent else 8
     if y_p < y_div:
-        if bg_p:
-            for ry in range(y_p, min(y_div, y_p + 3)):
-                g.fill_row_bg(1, W - 2, ry, bg_p)
+        if sel_push:
+            if transparent and y_p + 3 < y_div:
+                g.box(2, y_p - 1, W - 4, 5, fg="6")
+            elif bg_p:
+                for ry in range(y_p, min(y_div, y_p + 3)):
+                    g.fill_row_bg(1, W - 2, ry, bg_p)
 
-        g.text(2, y_p, "▸" if sel_push else " ", "3", bg_p, bold=True)
+        g.text(x_cursor, y_p, "▸" if sel_push else " ", "6" if sel_push else "1", bg_p, bold=True)
         g.text(x_mode, y_p, "[2] PUSH ", "6" if sel_push else "0", bg_p, bold=True)
         g.text(
             x_act,
@@ -261,11 +270,11 @@ def render_menu_frame(
             bg_p,
             bold=sel_push,
         )
-        g.text(x_right_col, y_p, truncate_right(f"local → {view.push.target_branch}", W - x_right_col - 2), "6", bg_p)
+        g.text(x_right_col, y_p, truncate_right(f"local → {view.push.target_branch}", W - x_right_col - card_right_pad), "6", bg_p)
 
     if y_p + 1 < y_div:
-        desc_p = "单选/多选仓库并 Enter 确认推送到 GitHub main（非阻塞 · commit + dry-run）"
-        g.text(x_act, y_p + 1, truncate_right(desc_p, W - x_act - 3), "1", bg_p)
+        desc_p = "单选/多选并 Enter 确认推送到 GitHub main（非阻塞 · commit + dry-run）"
+        g.text(x_act, y_p + 1, truncate_right(desc_p, W - x_act - card_right_pad), "1", bg_p)
 
     if y_p + 2 < y_div:
         if scanning:
@@ -278,10 +287,10 @@ def render_menu_frame(
             p_col = "9" if ahead_repos > 0 else ("6" if mine > 0 else "2")
             meta_p = f"{mine} mine · ↑{ahead_commits} ahead · {dirty_repos} dirty"
         g.draw_bar(x_act, y_p + 2, bar_w, p_ratio, p_col, bg_p)
-        g.text(x_act + bar_w + 2, y_p + 2, truncate_right(meta_p, W - (x_act + bar_w + 4)), "1", bg_p)
+        g.text(x_act + bar_w + 2, y_p + 2, truncate_right(meta_p, W - (x_act + bar_w + card_right_pad + 1)), "1", bg_p)
 
     # Optional compact live workspace highlights when screen has breathing room
-    y_prev = 12
+    y_prev = 13 if transparent else 12
     if y_div - y_prev >= 3 and highlight_repos and not scanning:
         g.hline(1, W - 2, y_prev, "─", "8")
         g.text(2, y_prev, " highlights ", "7")
@@ -357,7 +366,7 @@ def render_menu_frame(
     keys = "↑↓/jk/Tab switch · 1/f fetch · 2/p push · Enter open · r rescan · q quit"
     g.text(2, y_keys, truncate_right(keys, W - 4), "7")
 
-    return g.to_ansi(no_color=no_color)
+    return g.to_ansi(no_color=no_color, transparent=transparent)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -437,8 +446,9 @@ def _draw_fetch_row(
     selected: bool,
     marked: bool,
     interactive: bool,
+    transparent: bool = True,
 ) -> None:
-    bg = "s" if (selected and interactive) else None
+    bg = "s" if (selected and interactive and not transparent) else None
     if bg:
         g.fill_row_bg(1, cols.width - 2, y, bg)
     if interactive:
@@ -446,12 +456,13 @@ def _draw_fetch_row(
         g.text(cols.x_check, y, "[✓]" if marked else "[ ]", "2" if marked else "7", bg, bold=marked)
 
     fitted = truncate_left(repo.rel_path, cols.w_repo)
+    leaf_col = "3" if (selected and transparent) else "0"
     if "/" in fitted:
         sp = fitted.rfind("/") + 1
         cx = g.text(cols.x_repo, y, fitted[:sp], "7", bg)
-        g.text(cx, y, fitted[sp:], "0", bg, bold=selected)
+        g.text(cx, y, fitted[sp:], leaf_col, bg, bold=selected)
     else:
-        g.text(cols.x_repo, y, fitted, "0", bg, bold=selected)
+        g.text(cols.x_repo, y, fitted, leaf_col, bg, bold=selected)
 
     dirty_s = "*" if repo.dirty_count > 0 else ""
     br_disp = truncate_right(repo.branch, max(1, cols.w_branch - len(dirty_s)))
@@ -522,14 +533,24 @@ def _draw_fetch_row(
         g.text(cols.x_mark, y, "◌", "3", bg)
 
 
-def _draw_fetch_log_drawer(g: Grid, repo: FetchRepoState, fv: FetchViewState, width: int, height: int) -> None:
+def _draw_fetch_log_drawer(
+    g: Grid,
+    repo: FetchRepoState,
+    fv: FetchViewState,
+    width: int,
+    height: int,
+    transparent: bool = True,
+) -> None:
     mx = 3 if width >= 88 else 1
     my = 2 if height >= 22 else 1
     bw = max(44, width - mx * 2)
     bh = max(12, height - my * 2)
-    g.box(mx, my, bw, bh, fg="3", bg="d")
+    mbg = "" if transparent else "d"
+    if transparent:
+        g.fill(1, 1, width - 2, height - 2, " ", "", "")
+    g.box(mx, my, bw, bh, fg="3", bg=mbg)
     title = f" log · {repo.rel_path} · {repo.branch} · {repo.status.value.upper()} "
-    g.text(mx + 2, my, truncate_right(title, bw - 4), _fetch_status_color(repo.status), "d", bold=True)
+    g.text(mx + 2, my, truncate_right(title, bw - 4), _fetch_status_color(repo.status), mbg, bold=True)
 
     x0 = mx + 2
     max_w = bw - 4
@@ -542,11 +563,11 @@ def _draw_fetch_log_drawer(g: Grid, repo: FetchRepoState, fv: FetchViewState, wi
     ):
         if y >= my + bh - 4:
             break
-        cx = g.text(x0, y, f"{lbl}: ", "1", "d")
-        g.text(cx, y, truncate_right(val, max_w - 8), _fetch_status_color(repo.status) if lbl == "status" else "0", "d")
+        cx = g.text(x0, y, f"{lbl}: ", "1", mbg)
+        g.text(cx, y, truncate_right(val, max_w - 8), _fetch_status_color(repo.status) if lbl == "status" else "0", mbg)
         y += 1
 
-    g.hline(mx + 1, mx + bw - 2, y, "─", "8", "d")
+    g.hline(mx + 1, mx + bw - 2, y, "─", "8", mbg)
     y += 1
 
     content: list[tuple[str, str]] = []
@@ -569,10 +590,10 @@ def _draw_fetch_log_drawer(g: Grid, repo: FetchRepoState, fv: FetchViewState, wi
         if scroll + i >= len(content):
             break
         txt, col = content[scroll + i]
-        g.text(x0, y + i, truncate_right(txt, max_w), col, "d")
+        g.text(x0, y + i, truncate_right(txt, max_w), col, mbg)
 
-    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", "d")
-    g.text(x0, my + bh - 2, truncate_right("↑↓/jk scroll · r resync repo · f fetch repo · Esc/Enter close", max_w), "7", "d")
+    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", mbg)
+    g.text(x0, my + bh - 2, truncate_right("↑↓/jk scroll · Enter/r resync repo · f fetch repo · Esc/l close", max_w), "7", mbg)
 
 
 def render_fetch_frame(
@@ -582,6 +603,7 @@ def render_fetch_frame(
     width: int,
     height: int,
     no_color: bool = False,
+    transparent: bool = True,
 ) -> str:
     W = max(70, width)
     H = max(15, height)
@@ -639,6 +661,7 @@ def render_fetch_frame(
                 selected=(idx == fv.selected_idx),
                 marked=(r.index in fv.marked_indices),
                 interactive=True,
+                transparent=transparent,
             )
 
     g.hline(1, W - 2, y_div, "─", "8")
@@ -719,9 +742,9 @@ def render_fetch_frame(
         g.text(2, y_k, truncate_right("↑↓/jk · Space mark · Enter fetch · a all · l log · m mode · s sort · / find · b menu · q", W - 4), "7")
 
     if fv.log_open and n > 0:
-        _draw_fetch_log_drawer(g, repos[fv.selected_idx], fv, W, H)
+        _draw_fetch_log_drawer(g, repos[fv.selected_idx], fv, W, H, transparent=transparent)
 
-    return g.to_ansi(no_color=no_color)
+    return g.to_ansi(no_color=no_color, transparent=transparent)
 
 
 def render_fetch_static(
@@ -877,8 +900,9 @@ def _draw_push_row(
     selected: bool,
     marked: bool,
     interactive: bool,
+    transparent: bool = True,
 ) -> None:
-    bg = "s" if (selected and interactive) else None
+    bg = "s" if (selected and interactive and not transparent) else None
     if bg:
         g.fill_row_bg(1, cols.width - 2, y, bg)
     if interactive:
@@ -886,7 +910,7 @@ def _draw_push_row(
         g.text(cols.x_check, y, "[✓]" if marked else "[ ]", "2" if marked else "7", bg, bold=marked)
 
     fitted = truncate_left(repo.rel_path, cols.w_repo)
-    leaf_col = "6" if (repo.is_owned and not selected) else "0"
+    leaf_col = "3" if (selected and transparent) else ("6" if (repo.is_owned and not selected) else "0")
     if "/" in fitted:
         sp = fitted.rfind("/") + 1
         cx = g.text(cols.x_repo, y, fitted[:sp], "7", bg)
@@ -929,7 +953,14 @@ def _draw_push_row(
         g.text(cols.x_edge, y, edge_ch, edge_col, bg, bold=(edge_ch == "!"))
 
 
-def _draw_push_confirm_modal(g: Grid, pv: PushViewState, auth: AuthStatus, width: int, height: int) -> None:
+def _draw_push_confirm_modal(
+    g: Grid,
+    pv: PushViewState,
+    auth: AuthStatus,
+    width: int,
+    height: int,
+    transparent: bool = True,
+) -> None:
     targets = pv.confirm_targets
     if not targets:
         return
@@ -944,17 +975,20 @@ def _draw_push_confirm_modal(g: Grid, pv: PushViewState, auth: AuthStatus, width
     has_non_main = any(r.branch != pv.target_branch for r in targets)
 
     bcol = "5" if (not auth.ok or has_no_remote) else ("4" if (has_non_owned or has_non_main) else "3")
-    g.box(mx, my, bw, bh, fg=bcol, bg="d")
+    mbg = "" if transparent else "d"
+    if transparent:
+        g.fill(1, 1, width - 2, height - 2, " ", "", "")
+    g.box(mx, my, bw, bh, fg=bcol, bg=mbg)
     label = targets[0].rel_path if len(targets) == 1 else f"{len(targets)} selected repositories"
-    g.text(mx + 2, my, truncate_right(f" confirm push → {pv.target_branch} · {label} ", bw - 4), bcol, "d", bold=True)
+    g.text(mx + 2, my, truncate_right(f" confirm push → {pv.target_branch} · {label} ", bw - 4), bcol, mbg, bold=True)
 
     x0 = mx + 2
     max_w = bw - 4
     y = my + 1
     y_fdiv = my + bh - 3
 
-    cx = g.text(x0, y, "auth  : ", "1", "d")
-    g.text(cx, y, truncate_right(f"{auth.detail} {'✓' if auth.ok else '✗'}", max_w - 8), "2" if auth.ok else "5", "d", bold=True)
+    cx = g.text(x0, y, "auth  : ", "1", mbg)
+    g.text(cx, y, truncate_right(f"{auth.detail} {'✓' if auth.ok else '✗'}", max_w - 8), "2" if auth.ok else "5", mbg, bold=True)
     y += 1
 
     if len(targets) == 1:
@@ -968,71 +1002,71 @@ def _draw_push_confirm_modal(g: Grid, pv: PushViewState, auth: AuthStatus, width
         ):
             if y >= y_fdiv - 1:
                 break
-            cx = g.text(x0, y, f"{lbl}: ", "1", "d")
-            g.text(cx, y, truncate_right(val, max_w - 8), col, "d")
+            cx = g.text(x0, y, f"{lbl}: ", "1", mbg)
+            g.text(cx, y, truncate_right(val, max_w - 8), col, mbg)
             y += 1
     else:
-        cx = g.text(x0, y, "batch : ", "1", "d")
-        g.text(cx, y, f"{len(targets)} repositories → <remote>/{pv.target_branch}", "3", "d")
+        cx = g.text(x0, y, "batch : ", "1", mbg)
+        g.text(cx, y, f"{len(targets)} repositories → <remote>/{pv.target_branch}", "3", mbg)
         y += 1
 
-    g.hline(mx + 1, mx + bw - 2, y, "─", "8", "d")
+    g.hline(mx + 1, mx + bw - 2, y, "─", "8", mbg)
     y += 1
 
     if not auth.ok and y < y_fdiv:
-        g.text(x0, y, truncate_right(f"✗ {auth.error}", max_w), "5", "d", bold=True)
+        g.text(x0, y, truncate_right(f"✗ {auth.error}", max_w), "5", mbg, bold=True)
         y += 1
     if has_no_remote and y < y_fdiv:
-        g.text(x0, y, "✗ Selected repository has no remote configured.", "5", "d", bold=True)
+        g.text(x0, y, "✗ Selected repository has no remote configured.", "5", mbg, bold=True)
         y += 1
     if has_non_owned and y < y_fdiv:
         owners = sorted({r.github_owner for r in targets if r.github_owner and not r.is_owned})
-        g.text(x0, y, truncate_right(f"⚠ remote owner ({', '.join(owners)}) differs from gh user '{auth.username}'", max_w), "4", "d")
+        g.text(x0, y, truncate_right(f"⚠ remote owner ({', '.join(owners)}) differs from gh user '{auth.username}'", max_w), "4", mbg)
         y += 1
     if has_non_main and y < y_fdiv:
-        g.text(x0, y, truncate_right(f"⚠ non-{pv.target_branch} branch — will push HEAD:refs/heads/{pv.target_branch}", max_w), "4", "d")
+        g.text(x0, y, truncate_right(f"⚠ non-{pv.target_branch} branch — will push HEAD:refs/heads/{pv.target_branch}", max_w), "4", mbg)
         y += 1
     if has_dirty and y < y_fdiv:
-        g.text(x0, y, truncate_right("⚠ dirty files exist — [c] commit & push, or [Enter] push commits as-is", max_w), "4", "d")
+        g.text(x0, y, truncate_right("⚠ dirty files exist — [c] commit & push, or [Enter] push commits as-is", max_w), "4", mbg)
         y += 1
 
     if pv.commit_prompt_active and y + 1 < y_fdiv:
-        cx = g.text(x0, y, "commit msg: ", "9", "d", bold=True)
+        cx = g.text(x0, y, "commit msg: ", "9", mbg, bold=True)
         msg_vis = truncate_left(pv.commit_message, max_w - 14)
-        cx2 = g.text(cx, y, msg_vis, "0", "d")
-        g.text(min(mx + bw - 3, cx2), y, "▏", "3", "d")
+        cx2 = g.text(cx, y, msg_vis, "0", mbg)
+        g.text(min(mx + bw - 3, cx2), y, "▏", "3", mbg)
         y += 1
 
     if len(targets) == 1 and y < y_fdiv:
         r = targets[0]
         if r.unpushed_commits:
-            g.text(x0, y, f"── unpushed commits ({len(r.unpushed_commits)}) ──", "9", "d")
+            g.text(x0, y, f"── unpushed commits ({len(r.unpushed_commits)}) ──", "9", mbg)
             y += 1
             for cl in r.unpushed_commits:
                 if y >= y_fdiv:
                     break
-                g.text(x0, y, truncate_right("  " + cl, max_w), "0", "d")
+                g.text(x0, y, truncate_right("  " + cl, max_w), "0", mbg)
                 y += 1
         elif r.dirty_count > 0 and r.status_lines:
-            g.text(x0, y, f"── uncommitted files ({r.dirty_count}) ──", "4", "d")
+            g.text(x0, y, f"── uncommitted files ({r.dirty_count}) ──", "4", mbg)
             y += 1
             for sl in r.status_lines:
                 if y >= y_fdiv:
                     break
-                g.text(x0, y, truncate_right("  " + sl, max_w), "1", "d")
+                g.text(x0, y, truncate_right("  " + sl, max_w), "1", mbg)
                 y += 1
         elif r.remote_name and auth.ok:
-            g.text(x0, y, "  0 commits ahead of origin/main (push will verify up-to-date).", "1", "d")
+            g.text(x0, y, "  0 commits ahead of origin/main (push will verify up-to-date).", "1", mbg)
     elif len(targets) > 1 and y < y_fdiv:
-        g.text(x0, y, "── targets ──", "1", "d")
+        g.text(x0, y, "── targets ──", "1", mbg)
         y += 1
         for r in targets:
             if y >= y_fdiv:
                 break
-            g.text(x0, y, truncate_right(f"  • {r.rel_path} ({r.branch} → {r.target_ref_label}, ↑{r.ahead_count}, dirty:{r.dirty_count})", max_w), "0" if r.remote_name else "4", "d")
+            g.text(x0, y, truncate_right(f"  • {r.rel_path} ({r.branch} → {r.target_ref_label}, ↑{r.ahead_count}, dirty:{r.dirty_count})", max_w), "0" if r.remote_name else "4", mbg)
             y += 1
 
-    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", "d")
+    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", mbg)
     if pv.commit_prompt_active:
         foot = "Type commit msg · [Enter] add+commit+push · [Esc] cancel commit"
     elif not auth.ok or has_no_remote:
@@ -1041,17 +1075,27 @@ def _draw_push_confirm_modal(g: Grid, pv: PushViewState, auth: AuthStatus, width
         foot = "[Enter] push commits · [c] commit & push · [d] dry-run · [Esc] cancel"
     else:
         foot = f"[Enter] confirm push → {pv.target_branch} · [d] dry-run · [Esc] cancel"
-    g.text(x0, my + bh - 2, truncate_right(foot, max_w), "2" if (auth.ok and not has_no_remote) else "5", "d", bold=True)
+    g.text(x0, my + bh - 2, truncate_right(foot, max_w), "2" if (auth.ok and not has_no_remote) else "5", mbg, bold=True)
 
 
-def _draw_push_log_drawer(g: Grid, repo: PushRepoState, pv: PushViewState, width: int, height: int) -> None:
+def _draw_push_log_drawer(
+    g: Grid,
+    repo: PushRepoState,
+    pv: PushViewState,
+    width: int,
+    height: int,
+    transparent: bool = True,
+) -> None:
     mx = 3 if width >= 88 else 1
     my = 2 if height >= 22 else 1
     bw = max(44, width - mx * 2)
     bh = max(12, height - my * 2)
     _, st_col, _, _, _ = _push_visual_state(repo)
-    g.box(mx, my, bw, bh, fg="3", bg="d")
-    g.text(mx + 2, my, truncate_right(f" inspect · {repo.rel_path} · {repo.branch} → {repo.target_ref_label} ", bw - 4), st_col, "d", bold=True)
+    mbg = "" if transparent else "d"
+    if transparent:
+        g.fill(1, 1, width - 2, height - 2, " ", "", "")
+    g.box(mx, my, bw, bh, fg="3", bg=mbg)
+    g.text(mx + 2, my, truncate_right(f" inspect · {repo.rel_path} · {repo.branch} → {repo.target_ref_label} ", bw - 4), st_col, mbg, bold=True)
 
     x0 = mx + 2
     max_w = bw - 4
@@ -1064,11 +1108,11 @@ def _draw_push_log_drawer(g: Grid, repo: PushRepoState, pv: PushViewState, width
     ):
         if y >= my + bh - 4:
             break
-        cx = g.text(x0, y, f"{lbl}: ", "1", "d")
-        g.text(cx, y, truncate_right(val, max_w - 8), st_col if lbl == "state " else "0", "d")
+        cx = g.text(x0, y, f"{lbl}: ", "1", mbg)
+        g.text(cx, y, truncate_right(val, max_w - 8), st_col if lbl == "state " else "0", mbg)
         y += 1
 
-    g.hline(mx + 1, mx + bw - 2, y, "─", "8", "d")
+    g.hline(mx + 1, mx + bw - 2, y, "─", "8", mbg)
     y += 1
 
     content: list[tuple[str, str]] = []
@@ -1096,10 +1140,10 @@ def _draw_push_log_drawer(g: Grid, repo: PushRepoState, pv: PushViewState, width
         if scroll + i >= len(content):
             break
         txt, col = content[scroll + i]
-        g.text(x0, y + i, truncate_right(txt, max_w), col, "d")
+        g.text(x0, y + i, truncate_right(txt, max_w), col, mbg)
 
-    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", "d")
-    g.text(x0, my + bh - 2, truncate_right("↑↓/jk scroll · Enter push this repo · Esc/l close", max_w), "7", "d")
+    g.hline(mx + 1, mx + bw - 2, y_fdiv, "─", "8", mbg)
+    g.text(x0, my + bh - 2, truncate_right("↑↓/jk scroll · Enter push this repo · Esc/l close", max_w), "7", mbg)
 
 
 def render_push_frame(
@@ -1109,6 +1153,7 @@ def render_push_frame(
     width: int,
     height: int,
     no_color: bool = False,
+    transparent: bool = True,
 ) -> str:
     W = max(72, width)
     H = max(15, height)
@@ -1160,7 +1205,7 @@ def render_push_frame(
             if idx >= n:
                 break
             r = repos[idx]
-            _draw_push_row(g, 3 + row_i, r, cols, selected=(idx == pv.selected_idx), marked=(r.index in pv.marked_indices), interactive=True)
+            _draw_push_row(g, 3 + row_i, r, cols, selected=(idx == pv.selected_idx), marked=(r.index in pv.marked_indices), interactive=True, transparent=transparent)
 
     g.hline(1, W - 2, y_div, "─", "8")
     if n > vp:
@@ -1238,11 +1283,11 @@ def render_push_frame(
         g.text(2, y_k, truncate_right("↑↓/jk · Space mark · Enter push · l log · s sort · Tab filter · / find · r · b menu · q", W - 4), "7")
 
     if pv.confirm_open and pv.confirm_targets:
-        _draw_push_confirm_modal(g, pv, auth, W, H)
+        _draw_push_confirm_modal(g, pv, auth, W, H, transparent=transparent)
     elif pv.log_open and n > 0:
-        _draw_push_log_drawer(g, repos[pv.selected_idx], pv, W, H)
+        _draw_push_log_drawer(g, repos[pv.selected_idx], pv, W, H, transparent=transparent)
 
-    return g.to_ansi(no_color=no_color)
+    return g.to_ansi(no_color=no_color, transparent=transparent)
 
 
 def render_push_static(

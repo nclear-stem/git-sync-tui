@@ -18,7 +18,7 @@
 - **一体化双模式入口（`FETCH` / `PUSH`）**：启动后在模式选择主页一键切换，也可随时按 `b` 返回主菜单互切。
 - **FETCH 单选 / 多选 / 全量（非阻塞并发）**：进入 FETCH 后**不再强制全局拉取等待**；移动光标按 `Enter` 即可单选拉取指定仓库，`Space` 可勾选多个批量拉取，也可按 `a` 一键全量同步。后台采用常驻并发队列，某个仓库正在拉取时可继续自由选中下一个仓库入队，支持 `pull` / `ff-only` / `fetch` 三种模式。
 - **PUSH 单选 / 多选确认推送（非阻塞并发）**：绝不自动推送；启动时自动检测本机 `gh` / `git` / SSH 登录状态，光标单选或 `Space` 多选后按 `Enter` 弹出确认框推到 `main`（推完前也可直接操作下一个仓库入队），支持 `d` 预演 `dry-run` 与 `c` 内联 `commit + push`。双账号环境下，本人 `gh` 账号仓库自动绑定 `gh auth git-credential`，其他 owner 仓库保留系统 credential helper 并将 `gh` 作为回退。
-- **视觉美学**：参考 ASCII Magic `coverage-report` 的 GitHub Dark 24-bit TrueColor 配色与圆角表格排版，支持中英文路径宽字符精确对齐与终端窗口实时缩放。
+- **毛玻璃透明适配 + 视觉美学**：默认完全透明背景（不输出任何不透明 RGB 背景色块，进入备选屏幕前重置默认背景色 `49`），在 Ghostty / iTerm2 / WezTerm / Kitty / Warp / macOS 终端等毛玻璃透明终端下原生透出背景模糊质感；选中项改用浮动圆角聚焦框与高亮前景色呈现（如需传统深色实心底色可加 `--solid-bg`）。参考 ASCII Magic `coverage-report` 配色与圆角排版，支持中英文路径宽字符精确对齐与窗口实时缩放。
 
 ---
 

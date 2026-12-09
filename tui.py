@@ -139,6 +139,7 @@ class GitSyncTUI:
         timeout: float = 120.0,
         max_depth: int | None = None,
         no_color: bool = False,
+        transparent: bool = True,
     ) -> None:
         self.root = os.path.abspath(root)
         self.root_name = os.path.basename(self.root) or self.root
@@ -147,6 +148,7 @@ class GitSyncTUI:
         self.auto_fetch_all = auto_fetch_all
         self.max_depth = max_depth
         self.no_color = no_color
+        self.transparent = transparent
 
         self._dirty = threading.Event()
         self._dirty.set()
@@ -732,7 +734,8 @@ class GitSyncTUI:
 
         try:
             tty.setraw(stdin_fd)
-            os.write(stdout_fd, b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")
+            # Enter alt-screen and reset SGR/default bg BEFORE clearing so frosted-glass vibrancy stays intact
+            os.write(stdout_fd, b"\x1b[?1049h\x1b[0m\x1b[49m\x1b[?25l\x1b[?7l\x1b[2J")
 
             last_render = 0.0
             while not self._stop:
@@ -753,15 +756,24 @@ class GitSyncTUI:
                         p_stats = self.push_engine.snapshot_stats(selected_count=len(self.view.push.marked_indices), is_scanning=self._scanning)
                         with self.push_engine.lock:
                             highlights = filter_and_sort_push(list(self.push_engine.repos), PushSortKey.READY, PushFilterMode.READY, "")
-                        frame = render_menu_frame(self.view, f_stats, p_stats, highlights, tsize.columns, tsize.lines, no_color=self.no_color)
+                        frame = render_menu_frame(
+                            self.view, f_stats, p_stats, highlights, tsize.columns, tsize.lines,
+                            no_color=self.no_color, transparent=self.transparent,
+                        )
                     elif self.view.screen == AppScreen.FETCH:
                         vis_f = self._visible_fetch()
                         f_stats = self.fetch_engine.snapshot_stats(selected_count=len(self.view.fetch.marked_indices), is_scanning=self._scanning)
-                        frame = render_fetch_frame(vis_f, f_stats, self.view, tsize.columns, tsize.lines, no_color=self.no_color)
+                        frame = render_fetch_frame(
+                            vis_f, f_stats, self.view, tsize.columns, tsize.lines,
+                            no_color=self.no_color, transparent=self.transparent,
+                        )
                     else:
                         vis_p = self._visible_push()
                         p_stats = self.push_engine.snapshot_stats(selected_count=len(self.view.push.marked_indices), is_scanning=self._scanning)
-                        frame = render_push_frame(vis_p, p_stats, self.view, tsize.columns, tsize.lines, no_color=self.no_color)
+                        frame = render_push_frame(
+                            vis_p, p_stats, self.view, tsize.columns, tsize.lines,
+                            no_color=self.no_color, transparent=self.transparent,
+                        )
 
                     payload = "\x1b[H" + frame.replace("\n", "\r\n")
                     os.write(stdout_fd, payload.encode("utf-8", errors="replace"))
@@ -848,6 +860,11 @@ def parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--max-depth", type=int, default=None, help="Max directory scan depth.")
     parser.add_argument("--width", type=int, default=None, help="Fixed column width for --static output.")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI truecolor sequences.")
+    parser.add_argument(
+        "--solid-bg",
+        action="store_true",
+        help="Use opaque dark background fills for highlights/modals (default: transparent frosted-glass friendly).",
+    )
 
     args, extra = parser.parse_known_args(argv)
     if extra and extra[0] == "--":
@@ -964,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout=max(5.0, args.timeout),
         max_depth=args.max_depth,
         no_color=no_color,
+        transparent=not args.solid_bg,
     )
     return app.run()
 

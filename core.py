@@ -12,20 +12,22 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 
-# Exact GitHub Dark 10-color palette from ASCII Magic's `coverage-report`
+# GitHub Dark 10-color palette (tuned for crisp legibility over translucent/frosted-glass terminals)
 PALETTE: dict[str, tuple[int, int, int]] = {
     "0": (230, 237, 243),  # #e6edf3 bright foreground
-    "1": (139, 148, 158),  # #8b949e muted gray
+    "1": (149, 158, 168),  # #959ea8 muted gray
     "2": (126, 231, 135),  # #7ee787 green (synced / pushed / ok / ✓)
     "3": (121, 192, 255),  # #79c0ff blue (running / sort ▲ / cursor / accent)
     "4": (255, 166, 87),   # #ffa657 orange (dirty / warn / skip)
     "5": (255, 123, 114),  # #ff7b72 red (failed / ! / ✗)
     "6": (210, 168, 255),  # #d2a8ff purple (owned / push→main / non-main branch)
-    "7": (72, 79, 88),     # #484f58 border / dim path prefix / key hints
-    "8": (48, 54, 61),     # #30363d divider ─ / bar track ░
+    "7": (101, 112, 125),  # #65707d border / dim path prefix / key hints (glass-legible)
+    "8": (70, 80, 92),     # #46505c divider ─ / bar track ░ (glass-legible)
     "9": (242, 204, 96),   # #f2cc60 yellow (updated +N / ahead ↑N)
 }
 
+# Optional opaque background fills (only emitted when `--solid-bg` is enabled;
+# default transparent mode emits NO 48;2 background codes so terminal frosted-glass blur shines through!)
 BG_PALETTE: dict[str, tuple[int, int, int]] = {
     "s": (31, 36, 44),     # #1f242c selected row / card highlight
     "d": (13, 17, 23),     # #0d1117 modal backdrop
@@ -294,7 +296,12 @@ class Grid:
         if filled < width:
             self.text(x + filled, y, "░" * (width - filled), "8", bg)
 
-    def to_ansi(self, no_color: bool = False, line_sep: str = "\n") -> str:
+    def to_ansi(
+        self,
+        no_color: bool = False,
+        line_sep: str = "\n",
+        transparent: bool = True,
+    ) -> str:
         if no_color:
             lines = []
             for y in range(self.rows):
@@ -316,7 +323,7 @@ class Grid:
                 if c == "":
                     continue
                 fg = self.fg[idx]
-                bg = self.bg[idx]
+                bg = "" if transparent else self.bg[idx]
                 bd = self.bold[idx]
 
                 if fg != cur_fg or bg != cur_bg or bd != cur_bold:

@@ -171,23 +171,37 @@ class TestUnifiedEndToEnd(unittest.TestCase):
             vis_p = filter_and_sort_push(p_eng.repos, PushSortKey.READY, PushFilterMode.ALL, "")
 
             for w, h in ((84, 25), (104, 30), (74, 20)):
-                m_lines = _strip_ansi(render_menu_frame(view, f_stats, p_stats, vis_p, w, h)).split("\n")
+                m_raw = render_menu_frame(view, f_stats, p_stats, vis_p, w, h)
+                self.assertNotIn("\x1b[48;", m_raw, "Default transparent menu must not emit opaque bg")
+                m_lines = _strip_ansi(m_raw).split("\n")
                 self.assertEqual(len(m_lines), h)
                 for line in m_lines:
                     self.assertEqual(display_width(line), w, f"Menu width mismatch at {w}x{h}: {line!r}")
 
-                f_lines = _strip_ansi(render_fetch_frame(vis_f, f_stats, view, w, h)).split("\n")
+                f_raw = render_fetch_frame(vis_f, f_stats, view, w, h)
+                self.assertNotIn("\x1b[48;", f_raw, "Default transparent fetch must not emit opaque bg")
+                f_lines = _strip_ansi(f_raw).split("\n")
                 self.assertEqual(len(f_lines), h)
                 for line in f_lines:
                     self.assertEqual(display_width(line), w, f"Fetch width mismatch at {w}x{h}: {line!r}")
 
+                view.fetch.log_open = True
+                self.assertNotIn("\x1b[48;", render_fetch_frame(vis_f, f_stats, view, w, h))
+                view.fetch.log_open = False
+
                 view.push.confirm_open = True
                 view.push.confirm_targets = [vis_p[0]]
-                p_lines = _strip_ansi(render_push_frame(vis_p, p_stats, view, w, h)).split("\n")
+                p_raw = render_push_frame(vis_p, p_stats, view, w, h)
+                self.assertNotIn("\x1b[48;", p_raw, "Default transparent push modal must not emit opaque bg")
+                p_lines = _strip_ansi(p_raw).split("\n")
                 self.assertEqual(len(p_lines), h)
                 for line in p_lines:
                     self.assertEqual(display_width(line), w, f"Push width mismatch at {w}x{h}: {line!r}")
                 view.push.confirm_open = False
+
+                view.push.log_open = True
+                self.assertNotIn("\x1b[48;", render_push_frame(vis_p, p_stats, view, w, h))
+                view.push.log_open = False
 
             sf = render_fetch_static(vis_f, f_stats, view, width=92, no_color=True).split("\n")
             self.assertEqual(len(sf), 3 + len(vis_f) + 6)
