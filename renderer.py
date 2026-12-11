@@ -9,7 +9,9 @@ from typing import Sequence
 from core import (
     AuthStatus,
     Grid,
+    char_width,
     display_width,
+    fuzzy_match_repo,
     truncate_left,
     truncate_right,
 )
@@ -202,7 +204,7 @@ def render_menu_frame(
 
     footer_rows = 7
     y_div = H - footer_rows
-    bar_w = min(30, max(16, W - 50))
+    bar_w = 19  # 10 discrete cells + 9 spaces
     card_right_pad = 5 if transparent else 3
 
     # Option 1: FETCH card
@@ -369,6 +371,108 @@ def render_menu_frame(
     return g.to_ansi(no_color=no_color, transparent=transparent)
 
 
+def _draw_search_bar(
+    g: Grid,
+    y: int,
+    width: int,
+    query: str,
+    active: bool,
+    matched_count: int,
+    total_count: int,
+    action_word: str,
+) -> None:
+    """Render prominent top Quick-Search bar (always visible in FETCH & PUSH)."""
+    W = width
+    if active:
+        right_hint = f"{matched_count}/{total_count} · ↑↓ pick · Tab mark · Enter ok"
+        rx = W - 2 - display_width(right_hint)
+        cx = g.text(2, y, "[/]", "3", bold=True) + 1
+        cx = g.text(cx, y, "Search:", "3", bold=True) + 1
+        max_q = max(8, rx - cx - 3)
+        q_disp = truncate_left(query, max_q)
+        cx = g.text(cx, y, q_disp, "0", bold=True)
+        g.text(cx, y, "▏", "3", bold=True)
+        if rx > cx + 2:
+            # Color count in yellow if matches exist, red if 0
+            cnt_str = f"{matched_count}/{total_count}"
+            cx_r = g.text(rx, y, cnt_str, "9" if matched_count > 0 else "5", bold=True)
+            g.text(cx_r, y, right_hint[len(cnt_str) :], "7")
+    elif query:
+        right_hint = f"/ edit · Esc clear · Enter {action_word}"
+        rx = W - 2 - display_width(right_hint)
+        cx = g.text(2, y, "[/]", "9", bold=True) + 1
+        cx = g.text(cx, y, "Filter:", "9", bold=True) + 1
+        tag_cnt = f" ({matched_count}/{total_count})"
+        max_q = max(6, rx - cx - display_width(tag_cnt) - 4)
+        cx = g.text(cx, y, f'"{truncate_right(query, max_q)}"', "0", bold=True)
+        g.text(cx, y, tag_cnt, "9" if matched_count > 0 else "5")
+        if rx > cx + display_width(tag_cnt) + 2:
+            g.text(rx, y, right_hint, "7")
+    else:
+        right_cnt = f"{matched_count} / {total_count} repos"
+        rx = W - 2 - display_width(right_cnt)
+        cx = g.text(2, y, "[/]", "3") + 1
+        prompt = "Quick search: press / or Ctrl+F to find any repo (fuzzy)..."
+        g.text(cx, y, truncate_right(prompt, max(10, rx - cx - 2)), "7")
+        if rx > cx + 10:
+            g.text(rx, y, right_cnt, "1")
+
+
+def _draw_repo_path(
+    g: Grid,
+    x: int,
+    y: int,
+    rel_path: str,
+    max_w: int,
+    leaf_col: str,
+    selected: bool,
+    search_query: str,
+    bg: str | None,
+) -> None:
+    """Draw repository path with dim dir prefix and bold yellow fuzzy-match highlights."""
+    fitted = truncate_left(rel_path, max_w)
+    slash_pos = fitted.rfind("/")
+
+    hl_fitted: set[int] = set()
+    if search_query.strip():
+        _, _, raw_hl = fuzzy_match_repo(search_query, rel_path)
+        if raw_hl:
+            if fitted == rel_path:
+                hl_fitted = raw_hl
+            else:
+                # truncate_left prepends '…' and keeps the suffix of rel_path
+                suffix_len = len(fitted) - 1
+                dropped = len(rel_path) - suffix_len
+                hl_fitted = {1 + (idx - dropped) for idx in raw_hl if idx >= dropped}
+
+    if not hl_fitted:
+        if slash_pos != -1:
+            cx = g.text(x, y, fitted[: slash_pos + 1], "7", bg)
+            g.text(cx, y, fitted[slash_pos + 1 :], leaf_col, bg, bold=selected)
+        else:
+            g.text(x, y, fitted, leaf_col, bg, bold=selected)
+        return
+
+    cx = x
+    limit = x + max_w
+    for idx, ch in enumerate(fitted):
+        cw = char_width(ch)
+        if cw == 0:
+            continue
+        if cx + cw > limit:
+            break
+        if idx in hl_fitted:
+            fg = "9"
+            bd = True
+        elif slash_pos != -1 and idx <= slash_pos:
+            fg = "7"
+            bd = False
+        else:
+            fg = leaf_col
+            bd = selected
+        cx = g.text(cx, y, ch, fg, bg, bold=bd, max_x=limit)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 2. FETCH / PULL SCREEN
 # ══════════════════════════════════════════════════════════════════════════════
@@ -398,12 +502,7 @@ def _fetch_cols(width: int, interactive: bool) -> _FetchCols:
     x_repo = 7 if interactive else 2
     x_mark = w - 3
     show_time = w >= 80
-    if w < 80:
-        w_bar = 14
-    elif w <= 92:
-        w_bar = 18 + max(0, (w - 84) // 2)
-    else:
-        w_bar = min(30, 22 + (w - 92) // 4)
+    w_bar = 19  # 10 discrete cells separated by spaces (`█ ░ ...`)
     x_bar = x_mark - 1 - w_bar
     x_state = x_bar - 2 - 6
     if show_time:
@@ -447,6 +546,7 @@ def _draw_fetch_row(
     marked: bool,
     interactive: bool,
     transparent: bool = True,
+    search_query: str = "",
 ) -> None:
     bg = "s" if (selected and interactive and not transparent) else None
     if bg:
@@ -455,14 +555,8 @@ def _draw_fetch_row(
         g.text(cols.x_cursor, y, "▸" if selected else " ", "3" if selected else "1", bg, bold=selected)
         g.text(cols.x_check, y, "[✓]" if marked else "[ ]", "2" if marked else "7", bg, bold=marked)
 
-    fitted = truncate_left(repo.rel_path, cols.w_repo)
     leaf_col = "3" if (selected and transparent) else "0"
-    if "/" in fitted:
-        sp = fitted.rfind("/") + 1
-        cx = g.text(cols.x_repo, y, fitted[:sp], "7", bg)
-        g.text(cx, y, fitted[sp:], leaf_col, bg, bold=selected)
-    else:
-        g.text(cols.x_repo, y, fitted, leaf_col, bg, bold=selected)
+    _draw_repo_path(g, cols.x_repo, y, repo.rel_path, cols.w_repo, leaf_col, selected, search_query, bg)
 
     dirty_s = "*" if repo.dirty_count > 0 else ""
     br_disp = truncate_right(repo.branch, max(1, cols.w_branch - len(dirty_s)))
@@ -621,26 +715,31 @@ def render_fetch_frame(
         cx = g.text(cx, 0, fv.mode.label, "6")
         g.text(cx, 0, f" · jobs:{fv.jobs} · {stats['total']} repos ", "1")
 
-    sk = fv.sort_key
-    g.text(cols.x_repo, 1, "Repository ▲" if sk == FetchSortKey.NAME else "Repository", "3" if sk == FetchSortKey.NAME else "0", bold=True)
-    g.text(cols.x_branch, 1, "Branch", "0", bold=True)
-    g.text(cols.x_delta, 1, "  Δ ▼" if sk == FetchSortKey.DELTA else "    Δ", "3" if sk == FetchSortKey.DELTA else "0", bold=True)
-    if cols.show_time:
-        g.text(cols.x_time, 1, "Time▼" if sk == FetchSortKey.TIME else " Time", "3" if sk == FetchSortKey.TIME else "0", bold=True)
-    g.text(cols.x_state, 1, "Sync ▲" if sk == FetchSortKey.STATUS else "  Sync", "3" if sk == FetchSortKey.STATUS else "0", bold=True)
-    bar_hdr = f"Bar  [filter: {fv.filter_mode.value}]" if fv.filter_mode != FetchFilterMode.ALL else "Bar"
-    g.text(cols.x_bar, 1, truncate_right(bar_hdr, cols.w_bar + 2), "0", bold=True)
+    n = len(repos)
+    _draw_search_bar(g, 1, W, fv.search_query, fv.search_active, n, stats["total"], "fetch")
     g.hline(1, W - 2, 2, "─", "8")
+
+    y_hdr = 3
+    sk = fv.sort_key
+    g.text(cols.x_repo, y_hdr, "Repository ▲" if sk == FetchSortKey.NAME else "Repository", "3" if sk == FetchSortKey.NAME else "0", bold=True)
+    g.text(cols.x_branch, y_hdr, "Branch", "0", bold=True)
+    g.text(cols.x_delta, y_hdr, "  Δ ▼" if sk == FetchSortKey.DELTA else "    Δ", "3" if sk == FetchSortKey.DELTA else "0", bold=True)
+    if cols.show_time:
+        g.text(cols.x_time, y_hdr, "Time▼" if sk == FetchSortKey.TIME else " Time", "3" if sk == FetchSortKey.TIME else "0", bold=True)
+    g.text(cols.x_state, y_hdr, "Sync ▲" if sk == FetchSortKey.STATUS else "  Sync", "3" if sk == FetchSortKey.STATUS else "0", bold=True)
+    bar_hdr = f"Progress [{fv.filter_mode.value}]" if fv.filter_mode != FetchFilterMode.ALL else "Progress"
+    g.text(cols.x_bar, y_hdr, truncate_right(bar_hdr, cols.w_bar + 2), "0", bold=True)
+    g.hline(1, W - 2, 4, "─", "8")
 
     footer_rows = 7
     y_div = H - footer_rows
-    vp = max(1, y_div - 3)
-    n = len(repos)
+    y_body = 5
+    vp = max(1, y_div - y_body)
     if n == 0:
         fv.selected_idx = 0
         fv.scroll_offset = 0
-        msg = "no repositories match filter/search" if stats["total"] > 0 else ("scanning..." if stats["is_scanning"] else "no git repositories found")
-        g.text(cols.x_repo, 3, truncate_right(msg, W - 6), "1")
+        msg = "no repositories match search/filter — press Esc to clear" if stats["total"] > 0 else ("scanning..." if stats["is_scanning"] else "no git repositories found")
+        g.text(cols.x_repo, y_body, truncate_right(msg, W - 6), "1")
     else:
         fv.selected_idx = max(0, min(fv.selected_idx, n - 1))
         if fv.selected_idx < fv.scroll_offset:
@@ -655,13 +754,14 @@ def render_fetch_frame(
             r = repos[idx]
             _draw_fetch_row(
                 g,
-                3 + row_i,
+                y_body + row_i,
                 r,
                 cols,
                 selected=(idx == fv.selected_idx),
                 marked=(r.index in fv.marked_indices),
                 interactive=True,
                 transparent=transparent,
+                search_query=fv.search_query,
             )
 
     g.hline(1, W - 2, y_div, "─", "8")
@@ -732,14 +832,9 @@ def render_fetch_frame(
 
     y_k = y_div + 5
     if fv.search_active:
-        cx = g.text(2, y_k, "find / ", "3", bold=True)
-        cx = g.text(cx, y_k, fv.search_query, "0")
-        g.text(cx, y_k, "▏", "3")
-    elif fv.search_query:
-        cx = g.text(2, y_k, f'search: "{fv.search_query}" ', "9")
-        g.text(cx, y_k, f"({n} matched · Esc clear)", "7")
+        g.text(2, y_k, truncate_right("type to fuzzy-search · ↑↓ pick · Tab mark · Ctrl+U clear · Enter apply · Esc exit", W - 4), "3")
     else:
-        g.text(2, y_k, truncate_right("↑↓/jk · Space mark · Enter fetch · a all · l log · m mode · s sort · / find · b menu · q", W - 4), "7")
+        g.text(2, y_k, truncate_right("↑↓/jk · / search · Space mark · Enter fetch · a all · l log · m mode · s sort · b menu · q", W - 4), "7")
 
     if fv.log_open and n > 0:
         _draw_fetch_log_drawer(g, repos[fv.selected_idx], fv, W, H, transparent=transparent)
@@ -770,7 +865,7 @@ def render_fetch_static(
     if cols.show_time:
         g.text(cols.x_time, 1, " Time", "0", bold=True)
     g.text(cols.x_state, 1, "Sync ▲", "3", bold=True)
-    g.text(cols.x_bar, 1, "Bar", "0", bold=True)
+    g.text(cols.x_bar, 1, "Progress", "0", bold=True)
     g.hline(1, W - 2, 2, "─", "8")
 
     if not repos:
@@ -845,12 +940,7 @@ def _push_cols(width: int, interactive: bool) -> _PushCols:
     x_repo = 7 if interactive else 2
     x_edge = w - 3
     show_dirty = w >= 80
-    if w < 80:
-        w_bar = 14
-    elif w <= 92:
-        w_bar = 18 + max(0, (w - 84) // 2)
-    else:
-        w_bar = min(30, 22 + (w - 92) // 4)
+    w_bar = 19  # 10 discrete cells separated by spaces (`█ ░ ...`)
     x_bar = x_edge - 1 - w_bar
     x_state = x_bar - 2 - 6
     if show_dirty:
@@ -901,6 +991,7 @@ def _draw_push_row(
     marked: bool,
     interactive: bool,
     transparent: bool = True,
+    search_query: str = "",
 ) -> None:
     bg = "s" if (selected and interactive and not transparent) else None
     if bg:
@@ -909,14 +1000,8 @@ def _draw_push_row(
         g.text(cols.x_cursor, y, "▸" if selected else " ", "3" if selected else "1", bg, bold=selected)
         g.text(cols.x_check, y, "[✓]" if marked else "[ ]", "2" if marked else "7", bg, bold=marked)
 
-    fitted = truncate_left(repo.rel_path, cols.w_repo)
     leaf_col = "3" if (selected and transparent) else ("6" if (repo.is_owned and not selected) else "0")
-    if "/" in fitted:
-        sp = fitted.rfind("/") + 1
-        cx = g.text(cols.x_repo, y, fitted[:sp], "7", bg)
-        g.text(cx, y, fitted[sp:], leaf_col, bg, bold=selected)
-    else:
-        g.text(cols.x_repo, y, fitted, leaf_col, bg, bold=selected)
+    _draw_repo_path(g, cols.x_repo, y, repo.rel_path, cols.w_repo, leaf_col, selected, search_query, bg)
 
     dirty_s = "*" if repo.dirty_count > 0 else ""
     br_disp = truncate_right(repo.branch, max(1, cols.w_branch - len(dirty_s)))
@@ -1173,26 +1258,31 @@ def render_push_frame(
         cx = g.text(cx, 0, " · ", "7")
         g.text(cx, 0, auth_s + " ", "2" if auth.ok else "5")
 
-    sk = pv.sort_key
-    g.text(cols.x_repo, 1, "Repository ▲" if sk == PushSortKey.NAME else "Repository", "3" if sk == PushSortKey.NAME else "0", bold=True)
-    g.text(cols.x_branch, 1, "Branch", "0", bold=True)
-    g.text(cols.x_ahead, 1, "  ↑ ▼" if sk == PushSortKey.AHEAD else "    ↑", "3" if sk == PushSortKey.AHEAD else "0", bold=True)
-    if cols.show_dirty:
-        g.text(cols.x_dirty, 1, "Dirt▼" if sk == PushSortKey.DIRTY else "Dirty", "3" if sk == PushSortKey.DIRTY else "0", bold=True)
-    g.text(cols.x_state, 1, "Push ▲" if sk == PushSortKey.READY else "  Push", "3" if sk == PushSortKey.READY else "0", bold=True)
-    bar_hdr = f"Bar  [filter: {pv.filter_mode.value}]" if pv.filter_mode != PushFilterMode.ALL else "Bar"
-    g.text(cols.x_bar, 1, truncate_right(bar_hdr, cols.w_bar + 2), "0", bold=True)
+    n = len(repos)
+    _draw_search_bar(g, 1, W, pv.search_query, pv.search_active, n, stats["total"], "push")
     g.hline(1, W - 2, 2, "─", "8")
+
+    y_hdr = 3
+    sk = pv.sort_key
+    g.text(cols.x_repo, y_hdr, "Repository ▲" if sk == PushSortKey.NAME else "Repository", "3" if sk == PushSortKey.NAME else "0", bold=True)
+    g.text(cols.x_branch, y_hdr, "Branch", "0", bold=True)
+    g.text(cols.x_ahead, y_hdr, "  ↑ ▼" if sk == PushSortKey.AHEAD else "    ↑", "3" if sk == PushSortKey.AHEAD else "0", bold=True)
+    if cols.show_dirty:
+        g.text(cols.x_dirty, y_hdr, "Dirt▼" if sk == PushSortKey.DIRTY else "Dirty", "3" if sk == PushSortKey.DIRTY else "0", bold=True)
+    g.text(cols.x_state, y_hdr, "Push ▲" if sk == PushSortKey.READY else "  Push", "3" if sk == PushSortKey.READY else "0", bold=True)
+    bar_hdr = f"Progress [{pv.filter_mode.value}]" if pv.filter_mode != PushFilterMode.ALL else "Progress"
+    g.text(cols.x_bar, y_hdr, truncate_right(bar_hdr, cols.w_bar + 2), "0", bold=True)
+    g.hline(1, W - 2, 4, "─", "8")
 
     footer_rows = 7
     y_div = H - footer_rows
-    vp = max(1, y_div - 3)
-    n = len(repos)
+    y_body = 5
+    vp = max(1, y_div - y_body)
     if n == 0:
         pv.selected_idx = 0
         pv.scroll_offset = 0
-        msg = "no repositories match filter/search" if stats["total"] > 0 else ("scanning..." if stats["is_scanning"] else "no git repositories found")
-        g.text(cols.x_repo, 3, truncate_right(msg, W - 8), "1")
+        msg = "no repositories match search/filter — press Esc to clear" if stats["total"] > 0 else ("scanning..." if stats["is_scanning"] else "no git repositories found")
+        g.text(cols.x_repo, y_body, truncate_right(msg, W - 8), "1")
     else:
         pv.selected_idx = max(0, min(pv.selected_idx, n - 1))
         if pv.selected_idx < pv.scroll_offset:
@@ -1205,7 +1295,17 @@ def render_push_frame(
             if idx >= n:
                 break
             r = repos[idx]
-            _draw_push_row(g, 3 + row_i, r, cols, selected=(idx == pv.selected_idx), marked=(r.index in pv.marked_indices), interactive=True, transparent=transparent)
+            _draw_push_row(
+                g,
+                y_body + row_i,
+                r,
+                cols,
+                selected=(idx == pv.selected_idx),
+                marked=(r.index in pv.marked_indices),
+                interactive=True,
+                transparent=transparent,
+                search_query=pv.search_query,
+            )
 
     g.hline(1, W - 2, y_div, "─", "8")
     if n > vp:
@@ -1273,14 +1373,9 @@ def render_push_frame(
 
     y_k = y_div + 5
     if pv.search_active:
-        cx = g.text(2, y_k, "find / ", "3", bold=True)
-        cx = g.text(cx, y_k, pv.search_query, "0")
-        g.text(cx, y_k, "▏", "3")
-    elif pv.search_query:
-        cx = g.text(2, y_k, f'search: "{pv.search_query}" ', "9")
-        g.text(cx, y_k, f"({n} matched · Esc clear)", "7")
+        g.text(2, y_k, truncate_right("type to fuzzy-search · ↑↓ pick · Tab mark · Ctrl+U clear · Enter apply · Esc exit", W - 4), "3")
     else:
-        g.text(2, y_k, truncate_right("↑↓/jk · Space mark · Enter push · l log · s sort · Tab filter · / find · r · b menu · q", W - 4), "7")
+        g.text(2, y_k, truncate_right("↑↓/jk · / search · Space mark · Enter push · l log · s sort · Tab filter · r · b menu · q", W - 4), "7")
 
     if pv.confirm_open and pv.confirm_targets:
         _draw_push_confirm_modal(g, pv, auth, W, H, transparent=transparent)
@@ -1315,7 +1410,7 @@ def render_push_static(
     if cols.show_dirty:
         g.text(cols.x_dirty, 1, "Dirty", "0", bold=True)
     g.text(cols.x_state, 1, "Push ▲", "3", bold=True)
-    g.text(cols.x_bar, 1, "Bar", "0", bold=True)
+    g.text(cols.x_bar, 1, "Progress", "0", bold=True)
     g.hline(1, W - 2, 2, "─", "8")
 
     if not repos:

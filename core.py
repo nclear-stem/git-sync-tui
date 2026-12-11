@@ -288,13 +288,38 @@ class Grid:
         ratio: float,
         color: str,
         bg: str | None = None,
+        cells: int = 10,
     ) -> None:
+        """Draw a discrete 10-cell segmented progress bar (10 cells + 9 spaces = 19 cols)."""
         clamped = max(0.0, min(1.0, ratio))
-        filled = round(clamped * width)
-        if filled > 0:
-            self.text(x, y, "█" * filled, color, bg)
-        if filled < width:
-            self.text(x + filled, y, "░" * (width - filled), "8", bg)
+        exact = clamped * cells
+        full = int(exact)
+        frac = exact - full
+        # Promote near-complete cell (>=0.85) to full; show active partial cell `▒` for fractional progress
+        if frac >= 0.85 and full < cells:
+            full += 1
+            has_partial = False
+        else:
+            has_partial = (full < cells) and (frac >= 0.25 or (full == 0 and clamped > 0.01))
+
+        cx = x
+        for i in range(cells):
+            if cx >= x + width:
+                break
+            if i < full:
+                cell_fg = color
+                self.set_cell(cx, y, "█", cell_fg, bg)
+            elif i == full and has_partial:
+                cell_fg = color
+                self.set_cell(cx, y, "▒", cell_fg, bg)
+            else:
+                cell_fg = "8"
+                self.set_cell(cx, y, "░", cell_fg, bg)
+            cx += 1
+            if i < cells - 1 and cx < x + width:
+                # Keep same fg on invisible space separator to avoid redundant SGR transitions
+                self.set_cell(cx, y, " ", cell_fg, bg)
+                cx += 1
 
     def to_ansi(
         self,
@@ -358,6 +383,118 @@ class Grid:
             out_lines.append("".join(parts))
 
         return line_sep.join(out_lines)
+
+
+# ── Fast Fuzzy / Multi-Token Repository Search ───────────────────────────────
+
+_WORD_SEPS = frozenset("/-_ .")
+
+
+def _subsequence_match(token: str, target: str) -> tuple[bool, int, list[int]]:
+    """Find best-scoring fuzzy subsequence of `token` in lowercase `target`."""
+    tlen = len(token)
+    if tlen == 0:
+        return True, 0, []
+    pos: list[int] = []
+    start = 0
+    score = 0
+    prev = -2
+    for ch in token:
+        idx = target.find(ch, start)
+        if idx == -1:
+            return False, 0, []
+        pos.append(idx)
+        if idx == prev + 1:
+            score += 24  # consecutive run bonus
+        elif idx == 0 or target[idx - 1] in _WORD_SEPS:
+            score += 18  # word boundary bonus
+        else:
+            score += 6
+        prev = idx
+        start = idx + 1
+    # Compactness bonus: prefer tighter spans
+    span = pos[-1] - pos[0] + 1
+    score += max(0, 60 - (span - tlen) * 3)
+    return True, score, pos
+
+
+def fuzzy_match_repo(
+    query: str,
+    rel_path: str,
+    meta_text: str = "",
+) -> tuple[bool, int, set[int]]:
+    """Match multi-token / fuzzy query against repo path and metadata.
+
+    Returns (matched, score, highlight_indices_in_rel_path).
+    Higher scores indicate closer matches (exact leaf > prefix > substring > fuzzy > metadata).
+    """
+    raw = query.strip().lower()
+    if not raw:
+        return True, 0, set()
+
+    tokens = raw.split()
+    path_low = rel_path.lower()
+    meta_low = meta_text.lower()
+    slash_idx = path_low.rfind("/")
+    leaf_start = slash_idx + 1
+    leaf_low = path_low[leaf_start:]
+
+    total_score = 0
+    highlights: set[int] = set()
+
+    for tok in tokens:
+        # 1. Exact repo leaf name match
+        if tok == leaf_low:
+            total_score += 1200
+            highlights.update(range(leaf_start, len(path_low)))
+            continue
+
+        # 2. Substring inside repo leaf name (strongest practical match)
+        leaf_pos = leaf_low.find(tok)
+        if leaf_pos != -1:
+            abs_idx = leaf_start + leaf_pos
+            if leaf_pos == 0:
+                total_score += 750
+            elif leaf_low[leaf_pos - 1] in _WORD_SEPS:
+                total_score += 580
+            else:
+                total_score += 420
+            # Shorter leaf names rank slightly higher for the same match
+            total_score += max(0, 40 - len(leaf_low))
+            highlights.update(range(abs_idx, abs_idx + len(tok)))
+            continue
+
+        # 3. Substring anywhere in full rel_path
+        full_pos = path_low.find(tok)
+        if full_pos != -1:
+            if full_pos == 0 or path_low[full_pos - 1] in _WORD_SEPS:
+                total_score += 480
+            else:
+                total_score += 320
+            highlights.update(range(full_pos, full_pos + len(tok)))
+            continue
+
+        # 4. Fuzzy subsequence in repo leaf name first, then full path
+        ok_leaf, sc_leaf, pos_leaf = _subsequence_match(tok, leaf_low)
+        if ok_leaf:
+            total_score += 240 + sc_leaf
+            highlights.update(leaf_start + p for p in pos_leaf)
+            continue
+
+        ok_full, sc_full, pos_full = _subsequence_match(tok, path_low)
+        if ok_full:
+            total_score += 150 + sc_full
+            highlights.update(pos_full)
+            continue
+
+        # 5. Fallback substring match on branch / owner / status / note
+        if tok in meta_low:
+            total_score += 80
+            continue
+
+        return False, 0, set()
+
+    return True, total_score, highlights
 
 
 # ── Git / GitHub helpers & Auth Detection ────────────────────────────────────

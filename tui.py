@@ -19,6 +19,7 @@ from core import (
     AuthStatus,
     detect_auth,
     discover_repos,
+    fuzzy_match_repo,
     inspect_basic_repo,
     read_key,
 )
@@ -56,8 +57,8 @@ def filter_and_sort_fetch(
     filter_mode: FetchFilterMode,
     search_query: str,
 ) -> list[FetchRepoState]:
-    q = search_query.strip().lower()
-    out: list[FetchRepoState] = []
+    q = search_query.strip()
+    scored: list[tuple[int, FetchRepoState]] = []
     for r in repos:
         if filter_mode == FetchFilterMode.UPDATED and r.status != FetchStatus.UPDATED:
             continue
@@ -67,25 +68,30 @@ def filter_and_sort_fetch(
             continue
         elif filter_mode == FetchFilterMode.DIRTY and r.dirty_count == 0:
             continue
-        if q and q not in f"{r.rel_path} {r.branch} {r.summary_note} {r.status.value}".lower():
+        meta = f"{r.branch} {r.summary_note} {r.status.value}"
+        ok, score, _ = fuzzy_match_repo(q, r.rel_path, meta)
+        if not ok:
             continue
-        out.append(r)
+        scored.append((score, r))
 
-    if sort_key == FetchSortKey.STATUS:
-        out.sort(
-            key=lambda r: (
+    def base_key(r: FetchRepoState):
+        if sort_key == FetchSortKey.STATUS:
+            return (
                 FETCH_SORT_ORDER.get(r.status, 99),
                 -r.behind_count if r.status == FetchStatus.IDLE else -r.delta_commits,
                 r.rel_path.lower(),
             )
-        )
-    elif sort_key == FetchSortKey.NAME:
-        out.sort(key=lambda r: r.rel_path.lower())
-    elif sort_key == FetchSortKey.DELTA:
-        out.sort(key=lambda r: (0 if r.status == FetchStatus.FAILED else 1, -r.delta_commits, r.rel_path.lower()))
-    elif sort_key == FetchSortKey.TIME:
-        out.sort(key=lambda r: (-r.elapsed, r.rel_path.lower()))
-    return out
+        if sort_key == FetchSortKey.NAME:
+            return r.rel_path.lower()
+        if sort_key == FetchSortKey.DELTA:
+            return (0 if r.status == FetchStatus.FAILED else 1, -r.delta_commits, r.rel_path.lower())
+        return (-r.elapsed, r.rel_path.lower())
+
+    if q:
+        scored.sort(key=lambda item: (-item[0], base_key(item[1])))
+    else:
+        scored.sort(key=lambda item: base_key(item[1]))
+    return [r for _, r in scored]
 
 
 def filter_and_sort_push(
@@ -94,8 +100,8 @@ def filter_and_sort_push(
     filter_mode: PushFilterMode,
     search_query: str,
 ) -> list[PushRepoState]:
-    q = search_query.strip().lower()
-    out: list[PushRepoState] = []
+    q = search_query.strip()
+    scored: list[tuple[int, PushRepoState]] = []
     for r in repos:
         if filter_mode == PushFilterMode.MINE and not r.is_owned:
             continue
@@ -107,19 +113,26 @@ def filter_and_sort_push(
             continue
         elif filter_mode == PushFilterMode.DIRTY and r.dirty_count == 0:
             continue
-        if q and q not in f"{r.rel_path} {r.branch} {r.github_owner} {r.summary_note} {r.status.value}".lower():
+        meta = f"{r.branch} {r.github_owner} {r.summary_note} {r.status.value}"
+        ok, score, _ = fuzzy_match_repo(q, r.rel_path, meta)
+        if not ok:
             continue
-        out.append(r)
+        scored.append((score, r))
 
-    if sort_key == PushSortKey.READY:
-        out.sort(key=lambda r: (push_readiness_rank(r), -r.ahead_count, -r.dirty_count, r.rel_path.lower()))
-    elif sort_key == PushSortKey.NAME:
-        out.sort(key=lambda r: r.rel_path.lower())
-    elif sort_key == PushSortKey.AHEAD:
-        out.sort(key=lambda r: (-r.ahead_count, -r.dirty_count, r.rel_path.lower()))
-    elif sort_key == PushSortKey.DIRTY:
-        out.sort(key=lambda r: (-r.dirty_count, -r.ahead_count, r.rel_path.lower()))
-    return out
+    def base_key(r: PushRepoState):
+        if sort_key == PushSortKey.READY:
+            return (push_readiness_rank(r), -r.ahead_count, -r.dirty_count, r.rel_path.lower())
+        if sort_key == PushSortKey.NAME:
+            return r.rel_path.lower()
+        if sort_key == PushSortKey.AHEAD:
+            return (-r.ahead_count, -r.dirty_count, r.rel_path.lower())
+        return (-r.dirty_count, -r.ahead_count, r.rel_path.lower())
+
+    if q:
+        scored.sort(key=lambda item: (-item[0], base_key(item[1])))
+    else:
+        scored.sort(key=lambda item: base_key(item[1]))
+    return [r for _, r in scored]
 
 
 class GitSyncTUI:
@@ -312,12 +325,37 @@ class GitSyncTUI:
                 fv.search_query = ""
                 self._fetch_pinned = None
                 fv.selected_idx = 0
+                fv.scroll_offset = 0
+            elif key == "\x15":  # Ctrl+U clears input text
+                fv.search_query = ""
+                self._fetch_pinned = None
+                fv.selected_idx = 0
+                fv.scroll_offset = 0
+            elif key in ("\x1b[B", "\x1bOB", "\x0e"):  # Down / Ctrl+N while searching
+                if visible:
+                    fv.selected_idx = min(len(visible) - 1, fv.selected_idx + 1)
+                    self._fetch_pinned = visible[fv.selected_idx].index
+            elif key in ("\x1b[A", "\x1bOA", "\x10"):  # Up / Ctrl+P while searching
+                if visible:
+                    fv.selected_idx = max(0, fv.selected_idx - 1)
+                    self._fetch_pinned = None if fv.selected_idx == 0 else visible[fv.selected_idx].index
+            elif key == "\t":  # Tab toggles mark directly while searching
+                if visible:
+                    r = visible[fv.selected_idx]
+                    if r.index in fv.marked_indices:
+                        fv.marked_indices.remove(r.index)
+                    else:
+                        fv.marked_indices.add(r.index)
             elif key in ("\x7f", "\x08"):
                 fv.search_query = fv.search_query[:-1]
+                self._fetch_pinned = None
                 fv.selected_idx = 0
+                fv.scroll_offset = 0
             elif len(key) == 1 and ord(key) >= 32:
                 fv.search_query += key
+                self._fetch_pinned = None
                 fv.selected_idx = 0
+                fv.scroll_offset = 0
             return
 
         if fv.log_open:
@@ -473,7 +511,7 @@ class GitSyncTUI:
             fv.scroll_offset = 0
             self._fetch_pinned = None
             self._set_toast(f"filter → {fv.filter_mode.value}")
-        elif key == "/":
+        elif key in ("/", "\x06"):  # '/' or Ctrl+F opens Quick Search
             fv.search_active = True
         elif key == "m":
             fv.mode = fv.mode.next_mode()
@@ -571,12 +609,37 @@ class GitSyncTUI:
                 pv.search_query = ""
                 self._push_pinned = None
                 pv.selected_idx = 0
+                pv.scroll_offset = 0
+            elif key == "\x15":  # Ctrl+U clears input text
+                pv.search_query = ""
+                self._push_pinned = None
+                pv.selected_idx = 0
+                pv.scroll_offset = 0
+            elif key in ("\x1b[B", "\x1bOB", "\x0e"):  # Down / Ctrl+N while searching
+                if visible:
+                    pv.selected_idx = min(len(visible) - 1, pv.selected_idx + 1)
+                    self._push_pinned = visible[pv.selected_idx].index
+            elif key in ("\x1b[A", "\x1bOA", "\x10"):  # Up / Ctrl+P while searching
+                if visible:
+                    pv.selected_idx = max(0, pv.selected_idx - 1)
+                    self._push_pinned = None if pv.selected_idx == 0 else visible[pv.selected_idx].index
+            elif key == "\t":  # Tab toggles mark directly while searching
+                if visible:
+                    r = visible[pv.selected_idx]
+                    if r.index in pv.marked_indices:
+                        pv.marked_indices.remove(r.index)
+                    else:
+                        pv.marked_indices.add(r.index)
             elif key in ("\x7f", "\x08"):
                 pv.search_query = pv.search_query[:-1]
+                self._push_pinned = None
                 pv.selected_idx = 0
+                pv.scroll_offset = 0
             elif len(key) == 1 and ord(key) >= 32:
                 pv.search_query += key
+                self._push_pinned = None
                 pv.selected_idx = 0
+                pv.scroll_offset = 0
             return
 
         if pv.log_open:
@@ -686,7 +749,7 @@ class GitSyncTUI:
             pv.scroll_offset = 0
             self._push_pinned = None
             self._set_toast(f"filter → {pv.filter_mode.value}")
-        elif key == "/":
+        elif key in ("/", "\x06"):  # '/' or Ctrl+F opens Quick Search
             pv.search_active = True
         elif key == "r":
             if self._scanning or self.push_engine.running:

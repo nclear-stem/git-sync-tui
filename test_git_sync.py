@@ -10,7 +10,9 @@ from pathlib import Path
 
 from core import (
     AuthStatus,
+    Grid,
     discover_repos,
+    fuzzy_match_repo,
     inspect_basic_repo,
     parse_gh_auth_output,
     parse_github_remote,
@@ -185,6 +187,16 @@ class TestUnifiedEndToEnd(unittest.TestCase):
                 for line in f_lines:
                     self.assertEqual(display_width(line), w, f"Fetch width mismatch at {w}x{h}: {line!r}")
 
+                # Also verify active quick-search bar + fuzzy highlight rendering
+                view.fetch.search_active = True
+                view.fetch.search_query = "rep"
+                fs_raw = render_fetch_frame(vis_f, f_stats, view, w, h)
+                self.assertNotIn("\x1b[48;", fs_raw)
+                for line in _strip_ansi(fs_raw).split("\n"):
+                    self.assertEqual(display_width(line), w)
+                view.fetch.search_active = False
+                view.fetch.search_query = ""
+
                 view.fetch.log_open = True
                 self.assertNotIn("\x1b[48;", render_fetch_frame(vis_f, f_stats, view, w, h))
                 view.fetch.log_open = False
@@ -260,6 +272,38 @@ class TestParsersAndCLI(unittest.TestCase):
                 self.assertEqual(os.path.realpath(_resolve_root(None)), os.path.realpath(parent_dir))
         finally:
             os.chdir(old_cwd)
+
+    def test_fuzzy_search_ranking_and_highlights(self) -> None:
+        # Exact leaf > prefix > fuzzy subsequence
+        ok1, s1, h1 = fuzzy_match_repo("git-sync-tui", "tools/git-sync-tui")
+        ok2, s2, h2 = fuzzy_match_repo("git", "tools/git-sync-tui")
+        ok3, s3, h3 = fuzzy_match_repo("gstui", "tools/git-sync-tui")
+        ok4, s4, _ = fuzzy_match_repo("dsh mac", "dsh/dsh-singinglab-macos")
+        ok5, _, _ = fuzzy_match_repo("zzz", "tools/git-sync-tui")
+        ok6, s6, _ = fuzzy_match_repo("dev", "libs/runtime", "dev origin/dev")
+
+        self.assertTrue(ok1 and ok2 and ok3 and ok4 and ok6)
+        self.assertFalse(ok5)
+        self.assertGreater(s1, s2)
+        self.assertGreater(s2, s3)
+        self.assertGreater(s4, s6)
+        self.assertEqual(len(h3), 5)  # g, s, t, u, i highlighted
+        self.assertIn(6, h1)  # leaf start highlighted
+
+    def test_ten_cell_segmented_progress_bar(self) -> None:
+        for ratio, expected_filled_or_partial in ((0.0, 0), (0.08, 1), (0.5, 5), (0.68, 7), (1.0, 10)):
+            g = Grid(19, 1)
+            g.draw_bar(0, 0, 19, ratio, "2")
+            row = "".join(g.ch)
+            # Must be 10 discrete cells separated by single spaces (len 19)
+            self.assertEqual(len(row), 19)
+            cells = [row[i] for i in range(0, 19, 2)]
+            gaps = [row[i] for i in range(1, 19, 2)]
+            self.assertEqual(len(cells), 10)
+            self.assertTrue(all(ch == " " for ch in gaps), f"Expected space separators in {row!r}")
+            self.assertTrue(all(ch in ("█", "▒", "░") for ch in cells))
+            lit = sum(1 for ch in cells if ch in ("█", "▒"))
+            self.assertEqual(lit, expected_filled_or_partial, f"ratio={ratio} row={row!r}")
 
 
 if __name__ == "__main__":
